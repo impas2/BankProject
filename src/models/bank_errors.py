@@ -21,6 +21,11 @@ class ClientAlreadyExists(BankError):
 class AccountNotFound(BankError):
     pass
 
+class RecipientAccountNotFound(BankError):
+    pass
+
+class AcceptorAccountNotFound(BankError):
+    pass
 
 class ClientNotActive(BankError):
     pass

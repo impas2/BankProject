@@ -14,7 +14,7 @@ from models.account.account_errors import (
     AccountTypeNotAllowedError,
 )
 from models.account.bank_account import BankAccount
-from models.account.currency import Currency
+from models.common.currency import Currency
 from models.account.investment_account import InvestmentAccount, InvestmentActive
 from models.account.premium_account import PremiumAccount
 from models.account.savings_account import SavingsAccount

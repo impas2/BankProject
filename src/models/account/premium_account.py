@@ -3,7 +3,7 @@ from typing import Optional
 from uuid import UUID
 
 from models.account.account_errors import InvalidOperationError, InsufficientFundsError
-from models.account.currency import Currency
+from models.common.currency import Currency
 from models.account.abstract_account import AccountType, Person, AccountStatus
 from models.account.bank_account import BankAccount
 

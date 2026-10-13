@@ -7,7 +7,7 @@ from typing import Optional
 from models.account.abstract_account import AccountStatus, AccountType
 from models.account.account_errors import AccountTypeNotAllowedError
 from models.account.bank_account import BankAccount
-from models.account.currency import Currency
+from models.common.currency import Currency
 from models.account.investment_account import InvestmentAccount
 from models.account.premium_account import PremiumAccount
 from models.account.savings_account import SavingsAccount
@@ -20,6 +20,7 @@ class BankActions:
     SEARCH_ACCOUNTS = 1
     GET_TOTAL_BALANCE = 2
     GET_CLIENTS_RANKING = 3
+
 
 class SortDirection:
     ASC = 0
@@ -48,9 +49,9 @@ class Bank:
         self.validate_operation_time()
         if client not in self._clients:
             raise ClientNotActive("Client not found")
-        if account_type not in AccountType:
+        if not isinstance(account_type, AccountType):
             raise AccountTypeNotAllowedError("Invalid account type")
-        if currency not in Currency:
+        if not isinstance(currency, Currency):
             raise AccountTypeNotAllowedError("Invalid currency")
         if client.client_status != ClientStatus.ACTIVE:
             raise ClientNotActive("Client is not active")
@@ -59,13 +60,17 @@ class Bank:
 
         match account_type:
             case AccountType.SAVINGS:
-                acc = SavingsAccount(client.person, uuid.uuid4(), currency,account_number=uuid.uuid4().__str__())
+                acc = SavingsAccount(client.person, currency,
+                                     account_number=uuid.uuid4().__str__())
             case AccountType.INVESTMENT:
-                acc =InvestmentAccount(client.person, uuid.uuid4(), currency,account_number=uuid.uuid4().__str__())
+                acc = InvestmentAccount(client.person, currency,
+                                        account_number=uuid.uuid4().__str__())
             case AccountType.CURRENT:
-                acc =BankAccount(client.person, uuid.uuid4(), currency,account_number=uuid.uuid4().__str__())
+                acc = BankAccount(client.person, currency,
+                                  account_number=uuid.uuid4().__str__())
             case AccountType.PREMIUM:
-                acc =PremiumAccount(client.person, uuid.uuid4(), currency,account_number=uuid.uuid4().__str__())
+                acc = PremiumAccount(client.person, currency,
+                                     account_number=uuid.uuid4().__str__())
             case _:
                 raise AccountTypeNotAllowedError("Invalid account type")
 
@@ -82,24 +87,28 @@ class Bank:
     def freeze_account(self, account_id: str):
         self.validate_operation_time()
         for account in self._accounts:
-            if account.account_id == uuid.UUID(account_id) and account.account_status == AccountStatus.ACTIVE:
+            if account.account_id == uuid.UUID(
+                account_id) and account.account_status == AccountStatus.ACTIVE:
                 account.account_status = AccountStatus.FROZEN
                 return
 
     def unfreeze_account(self, account_id: str):
         self.validate_operation_time()
         for account in self._accounts:
-            if account.account_id == uuid.UUID(account_id) and account.account_status == AccountStatus.FROZEN:
+            if account.account_id == uuid.UUID(
+                account_id) and account.account_status == AccountStatus.FROZEN:
                 account.account_status = AccountStatus.ACTIVE
                 return
 
     def authenticate_client(self, client_id: str, password: str) -> None:
+        self.validate_operation_time()
+
         client = self.search_client(client_id)
         if client is None:
-            self.add_suspicious_actions(client_id, "Login attempt with client not found")
+            self.add_suspicious_actions(client_id,
+                                        "Login attempt with client not found")
             raise ClientNotActive("Client not found")
 
-        self.validate_operation_time()
         self.validate_client_status(client)
 
         if client.validate_secret(password):
@@ -159,7 +168,6 @@ class Bank:
         return total_balance
 
     def get_clients_ranking(self, currency: Currency):
-        self.validate_operation_time()
         clients_totals = {}
         for client in self._clients:
             client_total = 0
@@ -172,7 +180,8 @@ class Bank:
                     continue
                 client_total += account.get_balance
             clients_totals[client.id] = client_total
-        return MappingProxyType(dict(sorted(clients_totals.items(), key=lambda item: item[1], reverse=True)))
+        return MappingProxyType(dict(
+            sorted(clients_totals.items(), key=lambda item: item[1], reverse=True)))
 
     def validate_operation_time(self) -> None:
         if (datetime.now().hour < 5) or (datetime.now().hour > 23):

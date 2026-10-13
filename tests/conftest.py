@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 
-from models.account.currency import Currency
+from models.common.currency import Currency
 from models.account.abstract_account import Person
 from models.account.investment_account import InvestmentAccount
 from models.account.premium_account import PremiumAccount

@@ -12,7 +12,7 @@ from models.account.account_errors import (
     InsufficientFundsError,
     InvalidOperationError,
 )
-from models.account.currency import Currency
+from models.common.currency import Currency
 from models.account.savings_account import SavingsAccount
 
 

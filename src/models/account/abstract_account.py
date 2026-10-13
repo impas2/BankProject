@@ -5,7 +5,7 @@ from json.decoder import NaN
 from uuid import UUID
 
 from models.account.account_errors import InvalidOperationError
-from models.account.currency import Currency
+from models.common.currency import Currency
 
 
 class Person:

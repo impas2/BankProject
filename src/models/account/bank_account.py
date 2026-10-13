@@ -7,9 +7,9 @@ from models.account.account_errors import (
     AccountClosedError,
     AccountFrozenError,
     InsufficientFundsError,
-    InvalidOperationError,
+    InvalidOperationError, InvalidCurrencyError,
 )
-from models.account.currency import Currency
+from models.common.currency import Currency
 from models.account.abstract_account import AbstractAccount, AccountStatus, AccountType, Person
 
 
@@ -22,7 +22,9 @@ class BankAccount(AbstractAccount):
         account_number: Optional[str] = None,
         account_type: AccountType = AccountType.CURRENT,
         balance: Decimal = Decimal(0),
+        balance_snapshot_amount: Decimal = Decimal(0),
     ) -> None:
+        self._balance_snapshot_amount = balance_snapshot_amount
         if not isinstance(currency, Currency):
             raise InvalidOperationError("Валюта счёта должна быть Currency")
 
@@ -32,6 +34,12 @@ class BankAccount(AbstractAccount):
             account_id = uuid.uuid4()
         super().__init__(person, account_id, account_number, account_type, balance)
         self.currency = currency
+
+    def validate_account(self, currency: Currency):
+        self.validate_frozen()
+        self.validate_closed()
+        self.validate_currency(currency)
+
 
     def validate_frozen(self) -> None:
         if self.account_status == AccountStatus.FROZEN:
@@ -43,7 +51,7 @@ class BankAccount(AbstractAccount):
 
     def validate_currency(self, currency: Currency) -> None:
         if self.currency != currency:
-            raise InvalidOperationError(
+            raise InvalidCurrencyError(
                 f"Account {self.account_id} does not support currency {currency}"
             )
 
@@ -80,6 +88,20 @@ class BankAccount(AbstractAccount):
 
     def get_account_info(self) -> None:
         print(f"Account {self.account_id} has {self.get_balance} {self.currency}")
+
+    @property
+    def _balance_snapshot(self) -> Decimal:
+        return self._balance_snapshot_amount
+
+    @_balance_snapshot.setter
+    def _balance_snapshot(self, balance:Decimal):
+        self._balance_snapshot_amount = balance
+
+    def make_snapshot(self) -> None:
+        self._balance_snapshot_amount = self._balance
+
+    def return_snapshot(self) -> None:
+        self._balance = self._balance_snapshot_amount
 
     def __str__(self) -> str:
         return (

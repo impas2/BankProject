@@ -14,8 +14,17 @@ class InvalidOperationError(AccountError):
     pass
 
 
+class AccountAlreadyExists(AccountError):
+    pass
+
+
+class InvalidCurrencyError(InvalidOperationError):
+    pass
+
+
 class InsufficientFundsError(AccountError):
     pass
+
 
 class AccountTypeNotAllowedError(AccountError):
     pass

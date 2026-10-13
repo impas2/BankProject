@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from models.account.account_errors import InvalidOperationError
-from models.account.currency import Currency
+from models.common.currency import Currency
 from models.account.abstract_account import AccountStatus, AccountType, Person
 from models.account.bank_account import BankAccount
 

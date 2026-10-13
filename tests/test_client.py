@@ -6,7 +6,7 @@ import pytest
 from models.account.abstract_account import Person
 from models.account.account_errors import AccountError
 from models.account.bank_account import BankAccount
-from models.account.currency import Currency
+from models.common.currency import Currency
 from models.client.client import Client, ClientStatus
 from models.client.client_errors import ClientAgeError, ClientError
 

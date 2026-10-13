@@ -11,7 +11,7 @@ from models.account.account_errors import (
     InsufficientFundsError,
     InvalidOperationError,
 )
-from models.account.currency import Currency
+from models.common.currency import Currency
 from models.account.abstract_account import AccountStatus, AccountType
 from models.account.premium_account import PremiumAccount
 
