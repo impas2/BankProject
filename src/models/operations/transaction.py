@@ -19,6 +19,7 @@ class TransactionStatus(Enum):
     PENDING = "pending"
     SUCCESS = "success"
     FAILED = "failed"
+    BLOCKED = "blocked"
     PROCESSING = "processing"
 
 class TransactionPriority(Enum):
@@ -113,6 +114,10 @@ class Transaction:
     def set_transaction_failed(self, error_message: str) -> None:
         self.status = TransactionStatus.FAILED
         self._error_message = error_message
+
+    def set_transaction_blocked(self, blocked_reason) -> None:
+        self.status = TransactionStatus.BLOCKED
+        self._error_message = blocked_reason
 
     def set_transaction_success(self) -> None:
         self.status = TransactionStatus.SUCCESS

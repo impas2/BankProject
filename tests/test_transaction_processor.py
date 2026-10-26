@@ -1,5 +1,7 @@
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -9,8 +11,12 @@ from models.account.abstract_account import AccountStatus
 from models.account.account_errors import InvalidOperationError
 from models.account.bank_account import BankAccount
 from models.account.premium_account import PremiumAccount
+from models.audit.audit_event import AuditEventSeverity, AuditEventType
+from models.audit.audit_log import AuditLog
 from models.bank import Bank
+from models.client.client import Client
 from models.common.currency import Currency
+from models.compliance.risk_analyzer import RiskAnalyzer
 from models.operations.transaction import (
     Transaction,
     TransactionStatus,
@@ -45,10 +51,99 @@ def queue() -> TransactionQueue:
 
 
 @pytest.fixture
+def sender_client(sender: BankAccount) -> Client:
+    return Client(sender.person, [sender.account_number], [], "sender-secret")
+
+
+@pytest.fixture
+def recipient_client(recipient: BankAccount) -> Client:
+    return Client(recipient.person, [recipient.account_number], [], "recipient-secret")
+
+
+@pytest.fixture
+def bank(
+    sender: BankAccount,
+    recipient: BankAccount,
+    sender_client: Client,
+    recipient_client: Client,
+) -> Bank:
+    return Bank([sender_client, recipient_client], [sender, recipient])
+
+
+@pytest.fixture
+def audit_log(tmp_path: Path) -> AuditLog:
+    return AuditLog(str(tmp_path / "processor-audit.csv"))
+
+
+@pytest.fixture
+def processing_time() -> datetime:
+    return datetime(2026, 10, 26, 12, 0)
+
+
+@pytest.fixture
+def risk_analyser() -> RiskAnalyzer:
+    return RiskAnalyzer()
+
+
+@pytest.fixture
+def known_recipient_history(
+    audit_log: AuditLog,
+    sender: BankAccount,
+    recipient: BankAccount,
+    sender_client: Client,
+    processing_time: datetime,
+) -> None:
+    """Знакомый получатель для тестов остальных правил и обработки операций."""
+    audit_log.record_event(
+        event_type=AuditEventType.TRANSACTION_SUCCEEDED,
+        event_severity=AuditEventSeverity.INFO,
+        message="Previous successful transfer",
+        details={
+            "transaction_type": TransactionType.TRANSFER.value,
+            "sender_account_number": sender.account_number,
+            "recipient_account_number": recipient.account_number,
+        },
+        client_id=str(sender_client.id),
+        transaction_id=str(uuid4()),
+        timestamp=processing_time - timedelta(days=30),
+    )
+
+
+@pytest.fixture
 def processor(
-    sender: BankAccount, recipient: BankAccount, queue: TransactionQueue
+    bank: Bank,
+    queue: TransactionQueue,
+    audit_log: AuditLog,
+    risk_analyser: RiskAnalyzer,
+    processing_time: datetime,
+    known_recipient_history: None,
 ) -> TransactionProcessor:
-    return TransactionProcessor(Bank(clients=[], accounts=[sender, recipient]), queue)
+    return TransactionProcessor(
+        bank,
+        queue,
+        audit_log,
+        risk_analyser=risk_analyser,
+        clock=lambda: processing_time,
+    )
+
+
+@pytest.fixture
+def record_previous_transactions(
+    audit_log: AuditLog, processing_time: datetime
+) -> Callable[..., None]:
+    def record(client_id: str, count: int = 4) -> None:
+        for index in range(count):
+            audit_log.record_event(
+                event_type=AuditEventType.TRANSACTION_STARTED,
+                event_severity=AuditEventSeverity.INFO,
+                message="Previous transaction started",
+                details={},
+                client_id=client_id,
+                transaction_id=str(uuid4()),
+                timestamp=processing_time - timedelta(seconds=(index + 1) * 5),
+            )
+
+    return record
 
 
 @pytest.fixture
@@ -93,6 +188,773 @@ def fail_operation(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
         monkeypatch.setattr(account, operation, failing_operation)
 
     return patch
+
+
+class TestTransactionProcessorAudit:
+    @pytest.mark.parametrize("transaction_type", list(TransactionType))
+    def test_success_records_one_result_with_owner_and_operation_details(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender_client: Client,
+        recipient_client: Client,
+        make_transaction: Callable[..., Transaction],
+        transaction_type: TransactionType,
+    ) -> None:
+        transaction = make_transaction(transaction_type)
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_SUCCEEDED,
+        ]
+        initiator = (
+            recipient_client
+            if transaction_type == TransactionType.DEPOSIT
+            else sender_client
+        )
+        expected_details = {
+            "transaction_type": transaction_type.value,
+            "sender_account_number": (
+                "" if transaction_type == TransactionType.DEPOSIT else "sender"
+            ),
+            "recipient_account_number": (
+                "" if transaction_type == TransactionType.WITHDRAW else "recipient"
+            ),
+            "amount": "20",
+            "currency": "USD",
+            "attempt_number": "1",
+        }
+        if transaction_type != TransactionType.WITHDRAW:
+            expected_details["recipient_client_id"] = str(recipient_client.id)
+        for event in events:
+            assert event.get_client_id == str(initiator.id)
+            assert event.get_transaction_id == str(transaction.get_id)
+            assert event.get_severity is AuditEventSeverity.INFO
+            assert event.to_dict()["details"] == expected_details
+        assert events[-1].to_dict()["message"] == "Transaction succeeded"
+        assert events[0].get_event_id != events[1].get_event_id
+        assert (
+            audit_log.find(client_id=initiator.id, transaction_id=transaction.get_id)
+            == events
+        )
+
+        # Повторный вызов для уже завершённой транзакции не создаёт новые события.
+        processor.process_next(transaction)
+        assert audit_log.find(transaction_id=transaction.get_id) == events
+
+    @pytest.mark.parametrize("transaction_type", list(TransactionType))
+    @pytest.mark.parametrize("error_type", [InvalidOperationError, RuntimeError])
+    def test_failure_is_recorded_once_after_rollback(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender: BankAccount,
+        recipient: BankAccount,
+        sender_client: Client,
+        recipient_client: Client,
+        make_transaction: Callable[..., Transaction],
+        fail_operation: Callable[..., None],
+        transaction_type: TransactionType,
+        error_type: type[Exception],
+    ) -> None:
+        error = error_type("Ошибка после изменения баланса")
+        account = sender if transaction_type == TransactionType.WITHDRAW else recipient
+        operation = (
+            "withdraw" if transaction_type == TransactionType.WITHDRAW else "deposit"
+        )
+        fail_operation(account, operation, error)
+        transaction = make_transaction(transaction_type)
+        queue.add(transaction, None)
+
+        if error_type is RuntimeError:
+            with pytest.raises(RuntimeError) as exc_info:
+                processor.process_all()
+            assert exc_info.value is error
+        else:
+            processor.process_all()
+
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_FAILED,
+        ]
+        initiator = (
+            recipient_client
+            if transaction_type == TransactionType.DEPOSIT
+            else sender_client
+        )
+        assert all(event.get_client_id == str(initiator.id) for event in events)
+        failure = events[-1].to_dict()
+        assert failure["details"]["error_type"] == error_type.__name__
+        assert failure["details"]["error_message"] == str(error)
+        assert failure["details"]["attempt_number"] == "1"
+        assert str(error) in failure["message"]
+        assert "error_type" not in events[0].to_dict()["details"]
+        assert audit_log.find(min_severity=AuditEventSeverity.ERROR) == [events[-1]]
+        assert transaction.status is TransactionStatus.FAILED
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+
+    @pytest.mark.parametrize(
+        ("sender_number", "recipient_number", "error_type"),
+        [
+            ("missing", "recipient", "AcceptorAccountNotFound"),
+            ("sender", "missing", "RecipientAccountNotFound"),
+        ],
+    )
+    def test_missing_account_is_recorded_as_failure(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender_number: str,
+        recipient_number: str,
+        error_type: str,
+    ) -> None:
+        transaction = Transaction(
+            TransactionType.TRANSFER,
+            Decimal("20"),
+            Currency.USD,
+            recipient_number,
+            sender_number,
+        )
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        events = audit_log.find(transaction_id=transaction.get_id)
+        expected_types = [AuditEventType.TRANSACTION_STARTED]
+        if recipient_number == "missing":
+            expected_types.append(AuditEventType.RISK_DETECTED)
+        expected_types.append(AuditEventType.TRANSACTION_FAILED)
+        assert [event.get_event_type for event in events] == expected_types
+        assert events[-1].to_dict()["details"]["error_type"] == error_type
+
+    def test_unexpected_account_lookup_error_is_audited_and_propagated(
+        self,
+        processor: TransactionProcessor,
+        bank: Bank,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        make_transaction: Callable[..., Transaction],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        error = RuntimeError("Account lookup failed")
+
+        def fail_lookup(account_number: str) -> None:
+            raise error
+
+        monkeypatch.setattr(bank, "search_accounts_by_num", fail_lookup)
+        transaction = make_transaction()
+        queue.add(transaction, None)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            processor.process_all()
+
+        assert exc_info.value is error
+        assert transaction.status is TransactionStatus.FAILED
+        assert [
+            event.get_event_type
+            for event in audit_log.find(transaction_id=transaction.get_id)
+        ] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_FAILED,
+        ]
+
+    def test_unknown_operation_type_is_audited_as_failure(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        make_transaction: Callable[..., Transaction],
+    ) -> None:
+        transaction = make_transaction("unknown")
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert transaction.status is TransactionStatus.FAILED
+        assert len(events) == 2
+        assert events[-1].get_event_type is AuditEventType.TRANSACTION_FAILED
+        assert events[-1].to_dict()["details"]["error_type"] == "InvalidOperationError"
+
+    def test_retry_has_its_own_start_event_and_attempt_number(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        make_transaction: Callable[..., Transaction],
+        processing_time: datetime,
+    ) -> None:
+        transaction = make_transaction()
+        queue.add(transaction, None)
+        assert queue.take_ready(processing_time) is transaction
+        # Первая попытка уже состоялась; очередь получила запрос на повтор.
+        transaction.increment_retry_count()
+        queue.schedule_retry(transaction.get_id, processing_time)
+
+        processor.process_all()
+
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_RETRY_STARTED,
+            AuditEventType.TRANSACTION_SUCCEEDED,
+        ]
+        assert events[0].to_dict()["message"] == "Transaction retry started"
+        assert all(
+            event.to_dict()["details"]["attempt_number"] == "2" for event in events
+        )
+
+    def test_processor_passes_actual_event_times_to_audit(
+        self,
+        bank: Bank,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        make_transaction: Callable[..., Transaction],
+        risk_analyser: RiskAnalyzer,
+        known_recipient_history: None,
+    ) -> None:
+        started_at = datetime(2026, 10, 24, 12, 0, 0, 123456)
+        finished_at = started_at + timedelta(seconds=7)
+        times = iter([started_at, finished_at])
+        processor = TransactionProcessor(
+            bank,
+            queue,
+            audit_log,
+            clock=lambda: next(times),
+            risk_analyser=risk_analyser,
+        )
+        transaction = make_transaction()
+        transaction.status = TransactionStatus.PROCESSING
+
+        processor.process_next(transaction)
+
+        assert [
+            event.get_timestamp
+            for event in audit_log.find(transaction_id=transaction.get_id)
+        ] == [
+            started_at,
+            finished_at,
+        ]
+
+    def test_processor_history_survives_csv_and_uuid_search(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender_client: Client,
+        make_transaction: Callable[..., Transaction],
+    ) -> None:
+        transaction = make_transaction()
+        queue.add(transaction, None)
+        processor.process_all()
+        expected = [
+            event.to_dict()
+            for event in audit_log.find(transaction_id=transaction.get_id)
+        ]
+        assert len(audit_log.find(transaction_id=transaction.get_id)) == 2
+
+        audit_log.save_events()
+        audit_log.load_events()
+
+        for client_id in (sender_client.id, str(sender_client.id)):
+            for transaction_id in (transaction.get_id, str(transaction.get_id)):
+                events = audit_log.find(
+                    client_id=client_id, transaction_id=transaction_id
+                )
+                assert [event.to_dict() for event in events] == expected
+
+    def test_unknown_client_is_not_replaced_with_account_number(
+        self,
+        sender: BankAccount,
+        recipient: BankAccount,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        make_transaction: Callable[..., Transaction],
+        risk_analyser: RiskAnalyzer,
+        processing_time: datetime,
+    ) -> None:
+        processor = TransactionProcessor(
+            Bank([], [sender, recipient]),
+            queue,
+            audit_log,
+            risk_analyser=risk_analyser,
+            clock=lambda: processing_time,
+        )
+        transaction = make_transaction()
+        queue.add(transaction, None)
+
+        processor.process_all()
+        audit_log.save_events()
+        audit_log.load_events()
+
+        assert len(audit_log.get_events()) == 2
+        assert all(event.get_client_id is None for event in audit_log.get_events())
+
+
+class TestTransactionProcessorRisk:
+    def test_successful_first_transfer_makes_recipient_familiar_for_next_transfer(
+        self,
+        bank: Bank,
+        sender: BankAccount,
+        recipient: BankAccount,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        risk_analyser: RiskAnalyzer,
+        processing_time: datetime,
+        make_transaction: Callable[..., Transaction],
+    ) -> None:
+        processor = TransactionProcessor(
+            bank,
+            queue,
+            audit_log,
+            risk_analyser=risk_analyser,
+            clock=lambda: processing_time,
+        )
+        first = make_transaction()
+        queue.add(first, None)
+
+        processor.process_all()
+
+        assert first.status is TransactionStatus.SUCCESS
+        first_events = audit_log.find(transaction_id=first.get_id)
+        assert [event.get_event_type for event in first_events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.RISK_DETECTED,
+            AuditEventType.TRANSACTION_SUCCEEDED,
+        ]
+        assert first_events[1].to_dict()["details"]["risk_score"] == "1"
+        assert first_events[1].to_dict()["details"]["risk_reasons"] == "New recipient"
+
+        second = make_transaction()
+        queue.add(second, None)
+        processor.process_all()
+
+        assert second.status is TransactionStatus.SUCCESS
+        assert [
+            event.get_event_type
+            for event in audit_log.find(transaction_id=second.get_id)
+        ] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_SUCCEEDED,
+        ]
+        assert sender.get_balance == Decimal("60")
+        assert recipient.get_balance == Decimal("60")
+
+    def test_blocked_transfer_does_not_make_recipient_familiar_but_success_does(
+        self,
+        bank: Bank,
+        sender: BankAccount,
+        recipient: BankAccount,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        risk_analyser: RiskAnalyzer,
+        processing_time: datetime,
+        make_transaction: Callable[..., Transaction],
+    ) -> None:
+        sender.deposit(Decimal("1900"), Currency.USD)
+        processor = TransactionProcessor(
+            bank,
+            queue,
+            audit_log,
+            risk_analyser=risk_analyser,
+            clock=lambda: processing_time,
+        )
+        for _ in range(2):
+            transaction = make_transaction(amount=Decimal("1000"))
+            queue.add(transaction, None)
+
+            processor.process_all()
+
+            assert transaction.status is TransactionStatus.BLOCKED
+            assert sender.get_balance == Decimal("2000")
+            assert recipient.get_balance == Decimal("20")
+            events = audit_log.find(transaction_id=transaction.get_id)
+            assert [event.get_event_type for event in events] == [
+                AuditEventType.TRANSACTION_STARTED,
+                AuditEventType.RISK_DETECTED,
+                AuditEventType.TRANSACTION_BLOCKED,
+            ]
+            details = events[-1].to_dict()["details"]
+            assert details["risk_score"] == "3"
+            assert details["risk_level"] == "HIGH"
+            assert details["risk_reasons"] == "Large transfer amount; New recipient"
+            assert details["has_blocking_rules"] == "False"
+
+        small_transfer = make_transaction()
+        queue.add(small_transfer, None)
+        processor.process_all()
+        assert small_transfer.status is TransactionStatus.SUCCESS
+
+        large_transfer = make_transaction(amount=Decimal("1000"))
+        queue.add(large_transfer, None)
+        processor.process_all()
+
+        assert large_transfer.status is TransactionStatus.SUCCESS
+        events = audit_log.find(transaction_id=large_transfer.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.RISK_DETECTED,
+            AuditEventType.TRANSACTION_SUCCEEDED,
+        ]
+        assert events[1].to_dict()["details"]["risk_score"] == "2"
+        assert events[1].to_dict()["details"]["risk_reasons"] == "Large transfer amount"
+        assert sender.get_balance == Decimal("980")
+        assert recipient.get_balance == Decimal("1040")
+
+    @pytest.mark.parametrize("transaction_type", list(TransactionType))
+    @pytest.mark.parametrize("known_client", [True, False], ids=["known", "unknown"])
+    def test_night_operation_is_blocked_and_audited_without_changing_balances(
+        self,
+        bank: Bank,
+        sender: BankAccount,
+        recipient: BankAccount,
+        sender_client: Client,
+        recipient_client: Client,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        risk_analyser: RiskAnalyzer,
+        processing_time: datetime,
+        make_transaction: Callable[..., Transaction],
+        transaction_type: TransactionType,
+        known_client: bool,
+    ) -> None:
+        night = processing_time.replace(hour=2)
+        processor = TransactionProcessor(
+            bank if known_client else Bank([], [sender, recipient]),
+            queue,
+            audit_log,
+            risk_analyser=risk_analyser,
+            clock=lambda: night,
+        )
+        transaction = make_transaction(transaction_type)
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.BLOCKED
+        new_recipient = known_client and transaction_type == TransactionType.TRANSFER
+        expected_reason = (
+            "New recipient; Night operation" if new_recipient else "Night operation"
+        )
+        assert transaction.get_error_message == expected_reason
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+        events = audit_log.get_events()
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.RISK_DETECTED,
+            AuditEventType.TRANSACTION_BLOCKED,
+        ]
+        initiator = (
+            recipient_client
+            if transaction_type == TransactionType.DEPOSIT
+            else sender_client
+        )
+        expected_client_id = str(initiator.id) if known_client else None
+        assert all(event.get_client_id == expected_client_id for event in events)
+        assert all(
+            event.get_transaction_id == str(transaction.get_id) for event in events
+        )
+        for event in events[1:]:
+            details = event.to_dict()["details"]
+            assert details["risk_score"] == ("2" if new_recipient else "1")
+            assert details["risk_level"] == "HIGH"
+            assert details["risk_reasons"] == expected_reason
+            assert details["has_blocking_rules"] == "True"
+            assert details["attempt_number"] == "1"
+            assert event.get_severity is AuditEventSeverity.WARNING
+        assert "risk_score" not in events[0].to_dict()["details"]
+        assert "Night operation" in events[-1].to_dict()["message"]
+        assert audit_log.find(min_severity=AuditEventSeverity.WARNING) == events[1:]
+
+        processor.process_next(transaction)
+        processor.process_all()
+
+        assert transaction.retry_count == 1
+        assert audit_log.get_events() == events
+        assert queue.take_ready(night + timedelta(days=1)) is None
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+
+    @pytest.mark.parametrize(
+        ("amount", "previous_count", "reason"),
+        [
+            pytest.param("1000", 0, "Large transfer amount", id="large-amount"),
+            pytest.param("20", 4, "Frequent operations", id="frequency"),
+        ],
+    )
+    def test_medium_risk_is_audited_and_transfer_succeeds(
+        self,
+        processor: TransactionProcessor,
+        sender: BankAccount,
+        recipient: BankAccount,
+        sender_client: Client,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        record_previous_transactions: Callable[..., None],
+        make_transaction: Callable[..., Transaction],
+        amount: str,
+        previous_count: int,
+        reason: str,
+    ) -> None:
+        sender.deposit(Decimal("1900"), Currency.USD)
+        record_previous_transactions(str(sender_client.id), previous_count)
+        transaction = make_transaction(amount=Decimal(amount))
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.SUCCESS
+        assert sender.get_balance == Decimal("2000") - Decimal(amount)
+        assert recipient.get_balance == Decimal("20") + Decimal(amount)
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.RISK_DETECTED,
+            AuditEventType.TRANSACTION_SUCCEEDED,
+        ]
+        risk_event = events[1]
+        details = risk_event.to_dict()["details"]
+        assert details["risk_score"] == "2"
+        assert details["risk_level"] == "MEDIUM"
+        assert details["risk_reasons"] == reason
+        assert details["has_blocking_rules"] == "False"
+        assert risk_event.get_severity is AuditEventSeverity.WARNING
+        assert risk_event.get_client_id == str(sender_client.id)
+        assert details["sender_account_number"] == sender.account_number
+        assert details["recipient_account_number"] == recipient.account_number
+        assert "risk_score" not in events[0].to_dict()["details"]
+
+    def test_high_score_blocks_current_fifth_transaction_and_survives_csv(
+        self,
+        processor: TransactionProcessor,
+        sender: BankAccount,
+        recipient: BankAccount,
+        sender_client: Client,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        record_previous_transactions: Callable[..., None],
+        make_transaction: Callable[..., Transaction],
+    ) -> None:
+        sender.deposit(Decimal("1900"), Currency.USD)
+        record_previous_transactions(str(sender_client.id))
+        transaction = make_transaction(amount=Decimal("1000"))
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.BLOCKED
+        assert sender.get_balance == Decimal("2000")
+        assert recipient.get_balance == Decimal("20")
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.RISK_DETECTED,
+            AuditEventType.TRANSACTION_BLOCKED,
+        ]
+        for event in events[1:]:
+            details = event.to_dict()["details"]
+            assert details["risk_score"] == "4"
+            assert details["risk_level"] == "HIGH"
+            assert details["has_blocking_rules"] == "False"
+            assert (
+                details["risk_reasons"] == "Frequent operations; Large transfer amount"
+            )
+            assert event.get_severity is AuditEventSeverity.WARNING
+        assert (
+            transaction.get_error_message
+            == events[-1].to_dict()["details"]["risk_reasons"]
+        )
+        expected = [event.to_dict() for event in events]
+
+        audit_log.save_events()
+        audit_log.load_events()
+
+        assert [
+            event.to_dict()
+            for event in audit_log.find(transaction_id=transaction.get_id)
+        ] == expected
+
+    @pytest.mark.parametrize("amount", ["20", "1000"], ids=["low", "medium"])
+    def test_unknown_client_skips_other_clients_history_but_checks_amount(
+        self,
+        sender: BankAccount,
+        recipient: BankAccount,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        risk_analyser: RiskAnalyzer,
+        processing_time: datetime,
+        record_previous_transactions: Callable[..., None],
+        make_transaction: Callable[..., Transaction],
+        amount: str,
+    ) -> None:
+        sender.deposit(Decimal("1900"), Currency.USD)
+        record_previous_transactions("other-client", count=6)
+        processor = TransactionProcessor(
+            Bank([], [sender, recipient]),
+            queue,
+            audit_log,
+            risk_analyser=risk_analyser,
+            clock=lambda: processing_time,
+        )
+        transaction = make_transaction(amount=Decimal(amount))
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.SUCCESS
+        assert sender.get_balance == Decimal("2000") - Decimal(amount)
+        assert recipient.get_balance == Decimal("20") + Decimal(amount)
+        events = audit_log.find(transaction_id=transaction.get_id)
+        expected_types = [AuditEventType.TRANSACTION_STARTED]
+        if amount == "1000":
+            expected_types.append(AuditEventType.RISK_DETECTED)
+            details = events[1].to_dict()["details"]
+            assert details["risk_score"] == "2"
+            assert details["risk_level"] == "MEDIUM"
+            assert details["risk_reasons"] == "Large transfer amount"
+        expected_types.append(AuditEventType.TRANSACTION_SUCCEEDED)
+        assert [event.get_event_type for event in events] == expected_types
+        assert all(event.get_client_id is None for event in events)
+        expected = [event.to_dict() for event in events]
+
+        audit_log.save_events()
+        audit_log.load_events()
+
+        assert [
+            event.to_dict()
+            for event in audit_log.find(transaction_id=transaction.get_id)
+        ] == expected
+
+    def test_risk_uses_start_event_time_at_night_boundary(
+        self,
+        bank: Bank,
+        sender: BankAccount,
+        recipient: BankAccount,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        risk_analyser: RiskAnalyzer,
+        processing_time: datetime,
+        make_transaction: Callable[..., Transaction],
+        known_recipient_history: None,
+    ) -> None:
+        started_at = processing_time.replace(hour=4, minute=59, second=59)
+        detected_at = started_at + timedelta(seconds=1)
+        blocked_at = detected_at + timedelta(seconds=1)
+        times = iter([started_at, detected_at, blocked_at])
+        processor = TransactionProcessor(
+            bank,
+            queue,
+            audit_log,
+            risk_analyser=risk_analyser,
+            clock=lambda: next(times),
+        )
+        transaction = make_transaction()
+        transaction.status = TransactionStatus.PROCESSING
+
+        processor.process_next(transaction)
+
+        assert transaction.status is TransactionStatus.BLOCKED
+        assert transaction.get_error_message == "Night operation"
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+        assert [
+            event.get_timestamp
+            for event in audit_log.find(transaction_id=transaction.get_id)
+        ] == [
+            started_at,
+            detected_at,
+            blocked_at,
+        ]
+
+    def test_retry_is_assessed_without_counting_a_new_transaction(
+        self,
+        processor: TransactionProcessor,
+        sender: BankAccount,
+        sender_client: Client,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        processing_time: datetime,
+        record_previous_transactions: Callable[..., None],
+        make_transaction: Callable[..., Transaction],
+    ) -> None:
+        sender.deposit(Decimal("1900"), Currency.USD)
+        record_previous_transactions(str(sender_client.id))
+        transaction = make_transaction(amount=Decimal("1000"))
+        audit_log.record_event(
+            event_type=AuditEventType.TRANSACTION_STARTED,
+            event_severity=AuditEventSeverity.INFO,
+            message="Original attempt started",
+            details={"attempt_number": "1"},
+            client_id=str(sender_client.id),
+            transaction_id=str(transaction.get_id),
+            timestamp=processing_time - timedelta(minutes=2),
+        )
+        queue.add(transaction, None)
+        assert queue.take_ready(processing_time) is transaction
+        transaction.increment_retry_count()
+        queue.schedule_retry(transaction.get_id, processing_time)
+
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.SUCCESS
+        assert transaction.retry_count == 2
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_RETRY_STARTED,
+            AuditEventType.RISK_DETECTED,
+            AuditEventType.TRANSACTION_SUCCEEDED,
+        ]
+        assert events[2].to_dict()["details"]["risk_score"] == "2"
+        assert events[2].to_dict()["details"]["risk_reasons"] == "Large transfer amount"
+        assert all(
+            event.to_dict()["details"]["attempt_number"] == "2" for event in events[1:]
+        )
+
+    def test_analyzer_error_is_audited_and_propagated_before_balance_changes(
+        self,
+        processor: TransactionProcessor,
+        sender: BankAccount,
+        recipient: BankAccount,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        risk_analyser: RiskAnalyzer,
+        make_transaction: Callable[..., Transaction],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        error = RuntimeError("Risk analysis failed")
+
+        def fail_analysis(*args: Any, **kwargs: Any) -> None:
+            raise error
+
+        monkeypatch.setattr(risk_analyser, "analyze", fail_analysis)
+        transaction = make_transaction()
+        queue.add(transaction, None)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            processor.process_all()
+
+        assert exc_info.value is error
+        assert transaction.status is TransactionStatus.FAILED
+        assert transaction.get_error_message == str(error)
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_FAILED,
+        ]
+        assert events[-1].get_severity is AuditEventSeverity.ERROR
+        assert events[-1].to_dict()["details"]["error_message"] == str(error)
 
 
 class TestTransactionProcessor:
@@ -331,9 +1193,12 @@ class TestTransactionProcessor:
     def test_transfer_rollback_restores_premium_balance_and_fee(
         self,
         queue: TransactionQueue,
+        audit_log: AuditLog,
         recipient: BankAccount,
         make_premium_account: Callable[..., PremiumAccount],
         fail_operation: Callable[..., None],
+        risk_analyser: RiskAnalyzer,
+        processing_time: datetime,
         overdrawn: bool,
         error_type: type[Exception],
     ) -> None:
@@ -350,7 +1215,13 @@ class TestTransactionProcessor:
 
         error = error_type("Credit failed after premium debit")
         fail_operation(recipient, "deposit", error)
-        processor = TransactionProcessor(Bank([], [sender, recipient]), queue)
+        processor = TransactionProcessor(
+            Bank([], [sender, recipient]),
+            queue,
+            audit_log,
+            risk_analyser=risk_analyser,
+            clock=lambda: processing_time,
+        )
         transaction = Transaction(
             transaction_type=TransactionType.TRANSFER,
             amount=Decimal("20"),

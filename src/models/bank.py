@@ -7,12 +7,12 @@ from typing import Optional
 from models.account.abstract_account import AccountStatus, AccountType
 from models.account.account_errors import AccountTypeNotAllowedError
 from models.account.bank_account import BankAccount
-from models.common.currency import Currency
 from models.account.investment_account import InvestmentAccount
 from models.account.premium_account import PremiumAccount
 from models.account.savings_account import SavingsAccount
 from models.bank_errors import BankTimeOperationError, ClientNotActive
-from models.client.client import ClientStatus, Client
+from models.client.client import Client, ClientStatus
+from models.common.currency import Currency
 
 
 class BankActions:
@@ -122,6 +122,13 @@ class Bank:
     def search_client(self, client_id: str) -> Optional[Client]:
         for client in self._clients:
             if client.id == uuid.UUID(client_id):
+                return client
+        return None
+
+    def search_client_by_account_number(self, account_number: str) -> Optional[Client]:
+        """Найти клиента по зарегистрированному в банке номеру счёта."""
+        for client in self._clients:
+            if account_number in client.get_accounts:
                 return client
         return None
 
