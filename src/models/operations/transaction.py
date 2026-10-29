@@ -4,6 +4,7 @@ from decimal import Decimal
 from enum import Enum
 from types import MappingProxyType
 
+from models.common.bank_time import bank_now
 from models.common.currency import Currency
 
 
@@ -88,7 +89,7 @@ class Transaction:
     @status.setter
     def status(self, transaction_status: TransactionStatus) -> None:
         self._status = transaction_status
-        self.timestamps[datetime.now()] = transaction_status
+        self.timestamps[bank_now()] = transaction_status
 
     @property
     def get_error_message(self) -> str:
@@ -108,7 +109,7 @@ class Transaction:
 
     @timestamp.setter
     def timestamp(self, transaction_status: TransactionStatus) -> None:
-        current_timestamp = datetime.now()
+        current_timestamp = bank_now()
         self.timestamps[current_timestamp] = transaction_status
 
     def set_transaction_failed(self, error_message: str) -> None:

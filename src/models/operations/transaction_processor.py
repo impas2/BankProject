@@ -11,6 +11,7 @@ from models.bank_errors import (
     BankError,
     RecipientAccountNotFound,
 )
+from models.common.bank_time import bank_now
 from models.compliance.risk_analyzer import RiskAnalyzer
 from models.compliance.risk_level import RiskLevel
 from models.operations.transaction import (
@@ -28,7 +29,7 @@ class TransactionProcessor:
         queue: TransactionQueue,
         audit_log: AuditLog,
         *,
-        clock: Callable[[], datetime] = datetime.now,
+        clock: Callable[[], datetime] = bank_now,
         risk_analyser: RiskAnalyzer,
     ):
         self._queue = queue
@@ -154,6 +155,7 @@ class TransactionProcessor:
             "sender_account_number": sender_number,
             "recipient_account_number": recipient_number,
             "amount": str(transaction.get_amount),
+            "commission_amount": str(transaction.get_commission_amount),
             "currency": str(
                 getattr(transaction.get_currency, "name", transaction.get_currency)
             ),
@@ -219,10 +221,13 @@ class TransactionProcessor:
 
         acceptor.validate_account(transaction.get_currency)
         recipient.validate_account(transaction.get_currency)
+        acceptor.validate_amount(transaction.get_amount)
+        acceptor.validate_amount(transaction.get_commission_amount)
+        total_debit = transaction.get_amount + transaction.get_commission_amount
         acceptor.make_snapshot()
         recipient.make_snapshot()
         try:
-            acceptor.withdraw(transaction.get_amount, transaction.get_currency)
+            acceptor.withdraw(total_debit, transaction.get_currency)
             recipient.deposit(transaction.get_amount, transaction.get_currency)
         except Exception:
             acceptor.return_snapshot()

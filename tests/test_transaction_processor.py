@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -11,10 +11,12 @@ from models.account.abstract_account import AccountStatus
 from models.account.account_errors import InvalidOperationError
 from models.account.bank_account import BankAccount
 from models.account.premium_account import PremiumAccount
+from models.account.savings_account import SavingsAccount
 from models.audit.audit_event import AuditEventSeverity, AuditEventType
 from models.audit.audit_log import AuditLog
 from models.bank import Bank
 from models.client.client import Client
+from models.common.bank_time import BANK_TIMEZONE
 from models.common.currency import Currency
 from models.compliance.risk_analyzer import RiskAnalyzer
 from models.operations.transaction import (
@@ -155,11 +157,13 @@ def make_transaction(
         *,
         amount: Decimal = Decimal("20"),
         currency: Currency = Currency.USD,
+        commission_amount: Decimal = Decimal("0"),
     ) -> Transaction:
         return Transaction(
             transaction_type=transaction_type,
             amount=amount,
             currency=currency,
+            commission_amount=commission_amount,
             acceptor_account_number=sender.account_number,
             recipient_account_number=recipient.account_number,
         )
@@ -188,6 +192,347 @@ def fail_operation(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
         monkeypatch.setattr(account, operation, failing_operation)
 
     return patch
+
+
+class TestTransferCommission:
+    @pytest.mark.parametrize(
+        ("commission", "remaining"),
+        [(Decimal("0"), "80"), (Decimal("3"), "77"), (Decimal("80"), "0")],
+    )
+    def test_sender_pays_commission_and_recipient_receives_only_amount(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        commission: Decimal,
+        remaining: str,
+    ) -> None:
+        transaction = make_transaction(commission_amount=commission)
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        assert transaction.status == TransactionStatus.SUCCESS
+        assert sender.get_balance == Decimal(remaining)
+        assert recipient.get_balance == Decimal("40")
+        assert transaction.get_amount == Decimal("20")
+        assert transaction.get_commission_amount == commission
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_SUCCEEDED,
+        ]
+        for event in events:
+            assert event.to_dict()["details"]["commission_amount"] == str(commission)
+            assert event.to_dict()["details"]["amount"] == "20"
+        audit_log.save_events()
+        audit_log.load_events()
+        assert [
+            event.to_dict()
+            for event in audit_log.find(transaction_id=transaction.get_id)
+        ] == [event.to_dict() for event in events]
+
+    @pytest.mark.parametrize("commission", [Decimal("80.01"), Decimal("81")])
+    def test_balance_must_cover_amount_and_commission(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        commission: Decimal,
+    ) -> None:
+        transaction = make_transaction(commission_amount=commission)
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        assert transaction.status == TransactionStatus.FAILED
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+        failure = audit_log.find(transaction_id=transaction.get_id)[-1].to_dict()
+        assert failure["details"]["error_type"] == "InsufficientFundsError"
+        assert failure["details"]["commission_amount"] == str(commission)
+
+    def test_invalid_commission_is_rejected_without_balance_changes(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        invalid_nonnegative_decimal: Any,
+    ) -> None:
+        transaction = make_transaction(commission_amount=invalid_nonnegative_decimal)
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        assert transaction.status == TransactionStatus.FAILED
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_FAILED,
+        ]
+        assert events[-1].to_dict()["details"]["error_type"] == "InvalidOperationError"
+
+    def test_positive_commission_cannot_hide_negative_transfer_amount(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def unexpected_withdraw(*args: Any) -> None:
+            pytest.fail("An invalid transfer must not reach withdrawal")
+
+        monkeypatch.setattr(sender, "withdraw", unexpected_withdraw)
+        transaction = make_transaction(
+            amount=Decimal("-1"), commission_amount=Decimal("3")
+        )
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        assert transaction.status == TransactionStatus.FAILED
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+
+    @pytest.mark.parametrize("operation", ["withdraw", "deposit"])
+    @pytest.mark.parametrize("after_change", [False, True])
+    @pytest.mark.parametrize("error_type", [InvalidOperationError, RuntimeError])
+    def test_rollback_restores_transfer_and_commission(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        fail_operation: Callable[..., None],
+        operation: str,
+        after_change: bool,
+        error_type: type[Exception],
+    ) -> None:
+        error = error_type("Transfer failed")
+        account = sender if operation == "withdraw" else recipient
+        fail_operation(account, operation, error, after_change=after_change)
+        transaction = make_transaction(commission_amount=Decimal("3"))
+        queue.add(transaction, None)
+
+        if error_type is RuntimeError:
+            with pytest.raises(RuntimeError) as raised:
+                processor.process_all()
+            assert raised.value is error
+        else:
+            processor.process_all()
+
+        assert transaction.status == TransactionStatus.FAILED
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_FAILED,
+        ]
+        assert events[-1].to_dict()["details"]["commission_amount"] == "3"
+        assert events[-1].to_dict()["details"]["error_type"] == error_type.__name__
+
+    @pytest.mark.parametrize("account_type", [SavingsAccount, PremiumAccount])
+    def test_account_restrictions_apply_to_total_debit(
+        self,
+        account_creation_data: dict[str, Any],
+        recipient: BankAccount,
+        audit_log: AuditLog,
+        queue: TransactionQueue,
+        risk_analyser: RiskAnalyzer,
+        processing_time: datetime,
+        account_type: type[BankAccount],
+    ) -> None:
+        if account_type is SavingsAccount:
+            sender = SavingsAccount(**account_creation_data, min_balance=Decimal("80"))
+            expected_error = "InsufficientFundsError"
+        else:
+            sender = PremiumAccount(
+                **account_creation_data, withdrawal_limit=Decimal("22")
+            )
+            expected_error = "InvalidOperationError"
+        sender.deposit(Decimal("100"), Currency.USD)
+        transaction = Transaction(
+            TransactionType.TRANSFER,
+            Decimal("20"),
+            Currency.USD,
+            recipient.account_number,
+            sender.account_number,
+            commission_amount=Decimal("3"),
+        )
+        queue.add(transaction, None)
+        processor = TransactionProcessor(
+            Bank([], [sender, recipient]),
+            queue,
+            audit_log,
+            risk_analyser=risk_analyser,
+            clock=lambda: processing_time,
+        )
+
+        processor.process_all()
+
+        assert transaction.status == TransactionStatus.FAILED
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+        assert (
+            audit_log.find(transaction_id=transaction.get_id)[-1].to_dict()["details"][
+                "error_type"
+            ]
+            == expected_error
+        )
+
+    @pytest.mark.parametrize("fail_deposit", [False, True])
+    def test_premium_fee_is_charged_once_and_also_rolled_back(
+        self,
+        account_creation_data: dict[str, Any],
+        recipient: BankAccount,
+        audit_log: AuditLog,
+        queue: TransactionQueue,
+        risk_analyser: RiskAnalyzer,
+        processing_time: datetime,
+        fail_operation: Callable[..., None],
+        fail_deposit: bool,
+    ) -> None:
+        sender = PremiumAccount(
+            **account_creation_data,
+            withdrawal_limit=Decimal("30"),
+            overdraft_limit=Decimal("10"),
+            withdrawal_fee=Decimal("2"),
+        )
+        sender.deposit(Decimal("20"), Currency.USD)
+        if fail_deposit:
+            fail_operation(
+                recipient, "deposit", InvalidOperationError("Deposit failed")
+            )
+        transaction = Transaction(
+            TransactionType.TRANSFER,
+            Decimal("20"),
+            Currency.USD,
+            recipient.account_number,
+            sender.account_number,
+            commission_amount=Decimal("3"),
+        )
+        queue.add(transaction, None)
+        processor = TransactionProcessor(
+            Bank([], [sender, recipient]),
+            queue,
+            audit_log,
+            risk_analyser=risk_analyser,
+            clock=lambda: processing_time,
+        )
+
+        processor.process_all()
+
+        assert transaction.status == (
+            TransactionStatus.FAILED if fail_deposit else TransactionStatus.SUCCESS
+        )
+        assert sender.get_balance == Decimal("20" if fail_deposit else "-5")
+        assert recipient.get_balance == Decimal("20" if fail_deposit else "40")
+
+    def test_high_risk_transfer_does_not_charge_commission(
+        self,
+        bank: Bank,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        risk_analyser: RiskAnalyzer,
+        make_transaction: Callable[..., Transaction],
+        sender: BankAccount,
+        recipient: BankAccount,
+    ) -> None:
+        transaction = make_transaction(commission_amount=Decimal("3"))
+        queue.add(transaction, None)
+        processor = TransactionProcessor(
+            bank,
+            queue,
+            audit_log,
+            risk_analyser=risk_analyser,
+            clock=lambda: datetime(2026, 10, 26, 2),
+        )
+
+        processor.process_all()
+
+        assert transaction.status == TransactionStatus.BLOCKED
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.RISK_DETECTED,
+            AuditEventType.TRANSACTION_BLOCKED,
+        ]
+        assert all(
+            event.to_dict()["details"]["commission_amount"] == "3" for event in events
+        )
+
+
+class TestTransactionProcessorTime:
+    @pytest.mark.parametrize(
+        ("utc_time", "expected_status", "sender_balance", "recipient_balance"),
+        [
+            (
+                datetime(2026, 10, 26, 21, tzinfo=timezone.utc),
+                TransactionStatus.BLOCKED,
+                "100",
+                "20",
+            ),
+            (
+                datetime(2026, 10, 27, 2, tzinfo=timezone.utc),
+                TransactionStatus.SUCCESS,
+                "80",
+                "40",
+            ),
+        ],
+    )
+    def test_utc_clock_and_legacy_csv_history_use_moscow_time(
+        self,
+        bank: Bank,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        risk_analyser: RiskAnalyzer,
+        known_recipient_history: None,
+        make_transaction: Callable[..., Transaction],
+        sender: BankAccount,
+        recipient: BankAccount,
+        utc_time: datetime,
+        expected_status: TransactionStatus,
+        sender_balance: str,
+        recipient_balance: str,
+    ) -> None:
+        audit_log.save_events()
+        audit_log.load_events()
+        transaction = make_transaction()
+        queue.add(transaction, utc_time.astimezone(BANK_TIMEZONE).replace(tzinfo=None))
+        processor = TransactionProcessor(
+            bank, queue, audit_log, risk_analyser=risk_analyser, clock=lambda: utc_time
+        )
+
+        processor.process_all()
+
+        assert transaction.status == expected_status
+        assert sender.get_balance == Decimal(sender_balance)
+        assert recipient.get_balance == Decimal(recipient_balance)
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert events
+        assert all(event.get_timestamp == utc_time for event in events)
+        assert not any(
+            event.get_event_type == AuditEventType.TRANSACTION_FAILED
+            for event in events
+        )
 
 
 class TestTransactionProcessorAudit:
@@ -226,6 +571,7 @@ class TestTransactionProcessorAudit:
                 "" if transaction_type == TransactionType.WITHDRAW else "recipient"
             ),
             "amount": "20",
+            "commission_amount": "0",
             "currency": "USD",
             "attempt_number": "1",
         }

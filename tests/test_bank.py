@@ -2,7 +2,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -14,13 +14,13 @@ from models.account.account_errors import (
     AccountTypeNotAllowedError,
 )
 from models.account.bank_account import BankAccount
-from models.common.currency import Currency
 from models.account.investment_account import InvestmentAccount, InvestmentActive
 from models.account.premium_account import PremiumAccount
 from models.account.savings_account import SavingsAccount
 from models.bank import Bank
 from models.bank_errors import BankTimeOperationError, ClientNotActive
 from models.client.client import Client, ClientStatus
+from models.common.currency import Currency
 
 
 @pytest.fixture(autouse=True)
@@ -30,11 +30,15 @@ def bank_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[datetime], None]:
 
     class ControlledDateTime:
         @classmethod
-        def now(cls) -> datetime:
+        def now(cls, tz=None) -> datetime:
             nonlocal current
             result = current
             # События получают разные метки времени даже при быстром запуске.
             current += timedelta(microseconds=1)
+            if tz is not None:
+                if result.tzinfo is None:
+                    return result.replace(tzinfo=tz)
+                return result.astimezone(tz)
             return result
 
     def set_time(value: datetime) -> None:
@@ -288,6 +292,8 @@ class TestBank:
         assert account.currency is Currency.USD
         assert account.get_balance == Decimal("0")
         assert account.account_status is AccountStatus.ACTIVE
+        assert isinstance(account.account_id, UUID)
+        assert len(account.account_number) == 12
 
     def test_opened_accounts_receive_unique_numbers_and_ids(
         self, bank: Bank, client: Client

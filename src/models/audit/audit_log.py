@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Optional
 
 from models.audit.audit_event import AuditEvent, AuditEventSeverity, AuditEventType
+from models.common.bank_time import BANK_TIMEZONE, to_bank_time
 
 
 def _columns() -> list[str]:
@@ -36,7 +37,7 @@ class AuditLog:
         timestamp: Optional[datetime] = None,
     ) -> AuditEvent:
         if timestamp is None:
-            timestamp = datetime.now()
+            timestamp = datetime.now(BANK_TIMEZONE)
         elif not isinstance(timestamp, datetime):
             raise TypeError("Timestamp must be a datetime")
         event = AuditEvent(
@@ -100,10 +101,14 @@ class AuditLog:
             results = filter(lambda e: e.get_severity >= min_severity, results)
 
         if from_time is not None:
-            results = filter(lambda e: e.get_timestamp >= from_time, results)
+            from_time = to_bank_time(from_time)
+            results = filter(
+                lambda e: to_bank_time(e.get_timestamp) >= from_time, results
+            )
 
         if to_time is not None:
-            results = filter(lambda e: e.get_timestamp < to_time, results)
+            to_time = to_bank_time(to_time)
+            results = filter(lambda e: to_bank_time(e.get_timestamp) < to_time, results)
 
         return list(results)
 

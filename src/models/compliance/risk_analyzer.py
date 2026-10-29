@@ -4,6 +4,7 @@ from typing import Optional
 
 from models.audit.audit_event import AuditEventType
 from models.audit.audit_log import AuditLog
+from models.common.bank_time import to_bank_time
 from models.common.currency import Currency
 from models.compliance.risk_assessment import RiskAssessment
 from models.compliance.risk_rule import RiskRule
@@ -43,8 +44,9 @@ class RiskAnalyzer:
         client_id: Optional[str],
         history: AuditLog,
     ) -> RiskAssessment:
+        date_time = to_bank_time(date_time)
         accepted_rules = set()
-        if (date_time.hour < 5) or (date_time.hour > 23):
+        if date_time.hour < 5:
             rule: RiskRule = next(
                 filter(lambda rule: rule.name == "NIGHT_OPERATION", self.rules)
             )
@@ -87,6 +89,7 @@ class RiskAnalyzer:
         if client_id is None or client_id == "":
             return False
 
+        date_time = to_bank_time(date_time)
         transactions = history.find(
             client_id=client_id, event_type=AuditEventType.TRANSACTION_STARTED
         )
@@ -96,7 +99,11 @@ class RiskAnalyzer:
             if (
                 t.get_transaction_id is not None
                 and t.get_transaction_id != ""
-                and (date_time - timedelta(minutes=1) < t.get_timestamp <= date_time)
+                and (
+                    date_time - timedelta(minutes=1)
+                    < to_bank_time(t.get_timestamp)
+                    <= date_time
+                )
             ):
                 transaction_set.add(t.get_transaction_id)
 
@@ -118,6 +125,7 @@ class RiskAnalyzer:
         if transaction.get_transaction_type != TransactionType.TRANSFER:
             return False
 
+        date_time = to_bank_time(date_time)
         client_transfers = history.find(
             client_id=client_id, event_type=AuditEventType.TRANSACTION_SUCCEEDED
         )
@@ -126,7 +134,7 @@ class RiskAnalyzer:
         for event in client_transfers:
             details = event.to_dict()["details"]
             if (
-                event.get_timestamp <= date_time
+                to_bank_time(event.get_timestamp) <= date_time
                 and event.get_transaction_id != transaction_id
                 and details.get("transaction_type") == TransactionType.TRANSFER.value
                 and details.get("recipient_account_number") == recipient_number

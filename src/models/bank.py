@@ -12,6 +12,7 @@ from models.account.premium_account import PremiumAccount
 from models.account.savings_account import SavingsAccount
 from models.bank_errors import BankTimeOperationError, ClientNotActive
 from models.client.client import Client, ClientStatus
+from models.common.bank_time import BANK_TIMEZONE
 from models.common.currency import Currency
 
 
@@ -45,7 +46,7 @@ class Bank:
         self.validate_operation_time()
         self._clients.append(client)
 
-    def open_account(self, client: Client, account_type: str, currency: Currency):
+    def open_account(self, client: Client, account_type: AccountType, currency: Currency):
         self.validate_operation_time()
         if client not in self._clients:
             raise ClientNotActive("Client not found")
@@ -60,17 +61,21 @@ class Bank:
 
         match account_type:
             case AccountType.SAVINGS:
-                acc = SavingsAccount(client.person, currency,
-                                     account_number=uuid.uuid4().__str__())
+                acc = SavingsAccount(
+                    person=client.person, account_id=None, currency=currency
+                )
             case AccountType.INVESTMENT:
-                acc = InvestmentAccount(client.person, currency,
-                                        account_number=uuid.uuid4().__str__())
+                acc = InvestmentAccount(
+                    person=client.person, account_id=None, currency=currency
+                )
             case AccountType.CURRENT:
-                acc = BankAccount(client.person, currency,
-                                  account_number=uuid.uuid4().__str__())
+                acc = BankAccount(
+                    person=client.person, account_id=None, currency=currency
+                )
             case AccountType.PREMIUM:
-                acc = PremiumAccount(client.person, currency,
-                                     account_number=uuid.uuid4().__str__())
+                acc = PremiumAccount(
+                    person=client.person, account_id=None, currency=currency
+                )
             case _:
                 raise AccountTypeNotAllowedError("Invalid account type")
 
@@ -113,7 +118,7 @@ class Bank:
 
         if client.validate_secret(password):
             client.reset_auth_attempts(3)
-            self._authentications[client.id] = datetime.now()
+            self._authentications[client.id] = datetime.now(BANK_TIMEZONE)
         else:
             self.add_suspicious_actions(client_id, "Login attempt with wrong password")
             client.validate_auth_attempts()
@@ -191,7 +196,7 @@ class Bank:
             sorted(clients_totals.items(), key=lambda item: item[1], reverse=True)))
 
     def validate_operation_time(self) -> None:
-        if (datetime.now().hour < 5) or (datetime.now().hour > 23):
+        if datetime.now(BANK_TIMEZONE).hour < 5:
             raise BankTimeOperationError("Bank is closed")
 
     def validate_client_status(self, client: Client) -> None:
@@ -203,4 +208,4 @@ class Bank:
         return MappingProxyType(self._suspicious_actions.copy())
 
     def add_suspicious_actions(self, client_id: str, action: str) -> None:
-        self._suspicious_actions[datetime.now()] = (client_id, action)
+        self._suspicious_actions[datetime.now(BANK_TIMEZONE)] = (client_id, action)
