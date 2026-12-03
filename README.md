@@ -16,6 +16,25 @@ python3 src/main.py --client 2 --audit-file day6-audit.csv
 Номера клиентов для `--client` — от 1 до 6. CSV сохраняется, только если
 указан `--audit-file`. Время моделируется в часовом поясе банка.
 
+## День 7 — отчёты и графики
+
+Создайте `ReportBuilder(bank, audit_log)` из `models.report_builder`.
+Методы `build_client_report(client_id)`, `build_bank_report()` и
+`build_risk_report(from_time, to_time)` возвращают данные для
+`format_text()`, `export_to_json()` и `export_to_csv()`.
+
+`save_charts(risk_report, account_id, output_dir)` сохраняет три PNG
+без открытия окон. История баланса появляется после успешных операций
+процессора; старые события аудита по-прежнему читаются.
+
+Для проверки из чистого клона активируйте окружение Python 3.10 или новее
+и запустите из корня проекта:
+
+```bash
+uv pip install -r requirements.txt pytest
+PYTHONPATH=src MPLBACKEND=Agg python -m pytest -q tests/test_report_builder.py tests/test_transaction_processor.py
+```
+
 ## Стиль кода
 
 Оформление проверяет Ruff; настройки находятся в `pyproject.toml`.
@@ -51,7 +70,8 @@ uv sync --locked
 ```bash
 uv run --locked ruff check .
 uv run --locked ruff format --check .
-uv run --locked python -m pytest -q
+uv pip install -r requirements.txt
+uv run --no-sync python -m pytest -q
 ```
 
 Применить автоматические исправления и форматирование после новых изменений:

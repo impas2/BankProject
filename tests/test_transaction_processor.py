@@ -422,6 +422,7 @@ class TestTransferConversion:
         self,
         processor: TransactionProcessor,
         queue: TransactionQueue,
+        audit_log: AuditLog,
         sender: BankAccount,
         recipient: BankAccount,
         make_transaction: Callable[..., Transaction],
@@ -435,6 +436,16 @@ class TestTransferConversion:
         assert transaction.status is TransactionStatus.SUCCESS
         assert sender.get_balance == Decimal("77")
         assert recipient.get_balance == Decimal("36")
+        success = audit_log.find(
+            transaction_id=transaction.get_id,
+            event_type=AuditEventType.TRANSACTION_SUCCEEDED,
+        )[0].to_dict()["details"]
+        assert success["sender_account_id"] == str(sender.account_id)
+        assert success["sender_balance_after"] == "77"
+        assert success["sender_currency"] == "USD"
+        assert success["recipient_account_id"] == str(recipient.account_id)
+        assert success["recipient_balance_after"] == "36.00"
+        assert success["recipient_currency"] == "EUR"
 
     def test_missing_rate_fails_transfer_and_processing_continues(
         self,
@@ -622,6 +633,7 @@ class TestExternalTransfer:
         external_processor: TransactionProcessor,
         external_account: BankAccount,
         queue: TransactionQueue,
+        audit_log: AuditLog,
         sender: BankAccount,
         make_transaction: Callable[..., Transaction],
         fail_operation: Callable[..., None],
@@ -638,6 +650,12 @@ class TestExternalTransfer:
         assert transaction.get_commission_amount == Decimal("0")
         assert sender.get_balance == Decimal("100")
         assert external_account.get_balance == Decimal("20")
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert all(
+            "sender_balance_after" not in event.to_dict()["details"]
+            and "recipient_balance_after" not in event.to_dict()["details"]
+            for event in events
+        )
 
     @pytest.mark.parametrize(
         ("amount", "status", "sender_after", "recipient_after"),
@@ -1101,6 +1119,8 @@ class TestTransactionProcessorAudit:
         processor: TransactionProcessor,
         queue: TransactionQueue,
         audit_log: AuditLog,
+        sender: BankAccount,
+        recipient: BankAccount,
         sender_client: Client,
         recipient_client: Client,
         make_transaction: Callable[..., Transaction],
@@ -1140,7 +1160,20 @@ class TestTransactionProcessorAudit:
             assert event.get_client_id == str(initiator.id)
             assert event.get_transaction_id == str(transaction.get_id)
             assert event.get_severity is AuditEventSeverity.INFO
-            assert event.to_dict()["details"] == expected_details
+        assert events[0].to_dict()["details"] == expected_details
+        if transaction_type != TransactionType.DEPOSIT:
+            expected_details.update(
+                sender_account_id=str(sender.account_id),
+                sender_currency="USD",
+                sender_balance_after="80",
+            )
+        if transaction_type != TransactionType.WITHDRAW:
+            expected_details.update(
+                recipient_account_id=str(recipient.account_id),
+                recipient_currency="USD",
+                recipient_balance_after="40",
+            )
+        assert events[1].to_dict()["details"] == expected_details
         assert events[-1].to_dict()["message"] == "Transaction succeeded"
         assert events[0].get_event_id != events[1].get_event_id
         assert (

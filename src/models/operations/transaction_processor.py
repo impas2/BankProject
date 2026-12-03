@@ -4,6 +4,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional
 
 from models.account.account_errors import AccountError, InvalidOperationError
+from models.account.bank_account import BankAccount
 from models.audit.audit_event import AuditEvent, AuditEventSeverity, AuditEventType
 from models.audit.audit_log import AuditLog
 from models.bank import Bank
@@ -26,6 +27,14 @@ from models.operations.transaction import (
 from models.operations.transaction_queue import TransactionQueue
 
 _EXTERNAL_TRANSFER_RATE = Decimal("0.01")
+
+
+def _balance_details(role: str, account: BankAccount) -> dict[str, str]:
+    return {
+        f"{role}_account_id": str(account.account_id),
+        f"{role}_currency": account.currency.name,
+        f"{role}_balance_after": str(account.get_balance),
+    }
 
 
 class TransactionProcessor:
@@ -111,11 +120,13 @@ class TransactionProcessor:
                     return
             match processing_transaction.get_transaction_type:
                 case TransactionType.TRANSFER:
-                    charged_commission = self._make_transfer(processing_transaction)
+                    charged_commission, balances = self._make_transfer(
+                        processing_transaction
+                    )
                 case TransactionType.WITHDRAW:
-                    self._make_withdraw(processing_transaction)
+                    balances = self._make_withdraw(processing_transaction)
                 case TransactionType.DEPOSIT:
-                    self._make_deposit(processing_transaction)
+                    balances = self._make_deposit(processing_transaction)
                 case _:
                     raise InvalidOperationError("Invalid transaction type")
         except TemporaryTransactionError as error:
@@ -155,7 +166,7 @@ class TransactionProcessor:
                 AuditEventType.TRANSACTION_SUCCEEDED,
                 "Transaction succeeded",
                 client_id,
-                details,
+                {**details, **balances},
             )
 
     def _find_recipient_bank(self, bank_id: Optional[str]) -> Optional[Bank]:
@@ -256,7 +267,9 @@ class TransactionProcessor:
             },
         )
 
-    def _make_transfer(self, transaction: Transaction) -> Decimal:
+    def _make_transfer(
+        self, transaction: Transaction
+    ) -> tuple[Decimal, dict[str, str]]:
         recipient_bank_id = transaction.get_recipient_bank_id
         recipient_bank = self._find_recipient_bank(recipient_bank_id)
         if recipient_bank is None:
@@ -299,13 +312,16 @@ class TransactionProcessor:
         try:
             acceptor.withdraw(total_debit, source_currency)
             recipient.deposit(credited_amount, target_currency)
+            return commission_amount, {
+                **_balance_details("sender", acceptor),
+                **_balance_details("recipient", recipient),
+            }
         except Exception:
             acceptor.return_snapshot()
             recipient.return_snapshot()
             raise
-        return commission_amount
 
-    def _make_withdraw(self, transaction: Transaction) -> None:
+    def _make_withdraw(self, transaction: Transaction) -> dict[str, str]:
         acceptor = self._bank.search_accounts_by_num(
             account_number=transaction.get_acceptor_account_number
         )
@@ -316,11 +332,12 @@ class TransactionProcessor:
         acceptor.make_snapshot()
         try:
             acceptor.withdraw(transaction.get_amount, transaction.get_currency)
+            return _balance_details("sender", acceptor)
         except Exception:
             acceptor.return_snapshot()
             raise
 
-    def _make_deposit(self, transaction: Transaction) -> None:
+    def _make_deposit(self, transaction: Transaction) -> dict[str, str]:
         recipient = self._bank.search_accounts_by_num(
             account_number=transaction.get_recipient_account_number
         )
@@ -331,6 +348,7 @@ class TransactionProcessor:
         recipient.make_snapshot()
         try:
             recipient.deposit(transaction.get_amount, transaction.get_currency)
+            return _balance_details("recipient", recipient)
         except Exception:
             recipient.return_snapshot()
             raise
