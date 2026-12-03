@@ -1,0 +1,3 @@
+
+class CurrencyNotFoundError(Exception):
+    pass

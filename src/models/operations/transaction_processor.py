@@ -1,5 +1,6 @@
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional
 
 from models.account.account_errors import AccountError, InvalidOperationError
@@ -12,6 +13,8 @@ from models.bank_errors import (
     RecipientAccountNotFound,
 )
 from models.common.bank_time import bank_now
+from models.common.currency_converter import CurrencyConverter
+from models.common.currency_errors import CurrencyNotFoundError
 from models.compliance.risk_analyzer import RiskAnalyzer
 from models.compliance.risk_level import RiskLevel
 from models.operations.operations_error import TemporaryTransactionError
@@ -21,6 +24,8 @@ from models.operations.transaction import (
     TransactionType,
 )
 from models.operations.transaction_queue import TransactionQueue
+
+_EXTERNAL_TRANSFER_RATE = Decimal("0.01")
 
 
 class TransactionProcessor:
@@ -32,12 +37,20 @@ class TransactionProcessor:
         *,
         clock: Callable[[], datetime] = bank_now,
         risk_analyser: RiskAnalyzer,
+        currency_converter: CurrencyConverter,
+        external_banks: Optional[Mapping[str, Bank]] = None,
     ):
         self._queue = queue
         self._bank = bank
+        self._external_banks = (
+            dict(external_banks) if external_banks is not None else {}
+        )
+        if any(other_bank is bank for other_bank in self._external_banks.values()):
+            raise ValueError("The sender bank cannot be registered as an external bank")
         self._audit_log = audit_log
         self._clock = clock
         self._risk_analyser = risk_analyser
+        self._currency_converter = currency_converter
 
     def process_all(self) -> None:
         transaction = self._queue.take_ready(self._clock())
@@ -61,6 +74,7 @@ class TransactionProcessor:
             details,
         )
 
+        charged_commission = None
         try:
             assessment = self._risk_analyser.analyze(
                 transaction=processing_transaction,
@@ -97,7 +111,7 @@ class TransactionProcessor:
                     return
             match processing_transaction.get_transaction_type:
                 case TransactionType.TRANSFER:
-                    self._make_transfer(processing_transaction)
+                    charged_commission = self._make_transfer(processing_transaction)
                 case TransactionType.WITHDRAW:
                     self._make_withdraw(processing_transaction)
                 case TransactionType.DEPOSIT:
@@ -125,13 +139,17 @@ class TransactionProcessor:
                     "available_at": available_at.isoformat(),
                 },
             )
-        except (BankError, AccountError) as error:
+        except (BankError, AccountError, CurrencyNotFoundError) as error:
             self._record_failure(processing_transaction, error, client_id, details)
         except Exception as error:
             self._record_failure(processing_transaction, error, client_id, details)
             raise
         else:
-            processing_transaction.set_transaction_success()
+            processing_transaction.set_transaction_success(
+                commission_amount=charged_commission
+            )
+            if charged_commission is not None:
+                details = {**details, "commission_amount": str(charged_commission)}
             self._record_audit_event(
                 processing_transaction,
                 AuditEventType.TRANSACTION_SUCCEEDED,
@@ -139,6 +157,9 @@ class TransactionProcessor:
                 client_id,
                 details,
             )
+
+    def _find_recipient_bank(self, bank_id: Optional[str]) -> Optional[Bank]:
+        return self._bank if bank_id is None else self._external_banks.get(bank_id)
 
     def _audit_context(
         self, transaction: Transaction
@@ -154,14 +175,16 @@ class TransactionProcessor:
             if transaction_type != TransactionType.WITHDRAW
             else ""
         )
+        recipient_bank_id = transaction.get_recipient_bank_id
+        recipient_bank = self._find_recipient_bank(recipient_bank_id)
         sender_client = (
             self._bank.search_client_by_account_number(sender_number)
             if sender_number
             else None
         )
         recipient_client = (
-            self._bank.search_client_by_account_number(recipient_number)
-            if recipient_number
+            recipient_bank.search_client_by_account_number(recipient_number)
+            if recipient_number and recipient_bank is not None
             else None
         )
         # В текущей модели DEPOSIT — пополнение клиентом собственного счёта.
@@ -177,12 +200,15 @@ class TransactionProcessor:
             "sender_account_number": sender_number,
             "recipient_account_number": recipient_number,
             "amount": str(transaction.get_amount),
-            "commission_amount": str(transaction.get_commission_amount),
             "currency": str(
                 getattr(transaction.get_currency, "name", transaction.get_currency)
             ),
             "attempt_number": str(transaction.retry_count),
         }
+        if recipient_bank_id is None:
+            details["commission_amount"] = str(transaction.get_commission_amount)
+        else:
+            details["recipient_bank_id"] = recipient_bank_id
         if recipient_client is not None:
             details["recipient_client_id"] = str(recipient_client.id)
         return (str(client.id) if client is not None else None), details
@@ -230,11 +256,16 @@ class TransactionProcessor:
             },
         )
 
-    def _make_transfer(self, transaction: Transaction) -> None:
+    def _make_transfer(self, transaction: Transaction) -> Decimal:
+        recipient_bank_id = transaction.get_recipient_bank_id
+        recipient_bank = self._find_recipient_bank(recipient_bank_id)
+        if recipient_bank is None:
+            raise InvalidOperationError(f"Unknown recipient bank: {recipient_bank_id}")
+
         acceptor = self._bank.search_accounts_by_num(
             account_number=transaction.get_acceptor_account_number
         )
-        recipient = self._bank.search_accounts_by_num(
+        recipient = recipient_bank.search_accounts_by_num(
             account_number=transaction.get_recipient_account_number
         )
         if acceptor is None:
@@ -242,20 +273,37 @@ class TransactionProcessor:
         if recipient is None:
             raise RecipientAccountNotFound("Recipient account not found")
 
-        acceptor.validate_account(transaction.get_currency)
-        recipient.validate_account(transaction.get_currency)
-        acceptor.validate_amount(transaction.get_amount)
-        acceptor.validate_amount(transaction.get_commission_amount)
-        total_debit = transaction.get_amount + transaction.get_commission_amount
+        amount = transaction.get_amount
+        source_currency = transaction.get_currency
+        target_currency = recipient.currency
+        acceptor.validate_account(source_currency)
+        recipient.validate_account(target_currency)
+        acceptor.validate_amount(amount)
+        commission_amount = (
+            transaction.get_commission_amount
+            if recipient_bank_id is None
+            else (amount * _EXTERNAL_TRANSFER_RATE).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        )
+        acceptor.validate_amount(commission_amount)
+        credited_amount = self._currency_converter.convert(
+            amount, source_currency, target_currency
+        )
+        if amount > 0 and credited_amount == 0:
+            raise InvalidOperationError("Converted amount rounds to zero")
+
+        total_debit = amount + commission_amount
         acceptor.make_snapshot()
         recipient.make_snapshot()
         try:
-            acceptor.withdraw(total_debit, transaction.get_currency)
-            recipient.deposit(transaction.get_amount, transaction.get_currency)
+            acceptor.withdraw(total_debit, source_currency)
+            recipient.deposit(credited_amount, target_currency)
         except Exception:
             acceptor.return_snapshot()
             recipient.return_snapshot()
             raise
+        return commission_amount
 
     def _make_withdraw(self, transaction: Transaction) -> None:
         acceptor = self._bank.search_accounts_by_num(

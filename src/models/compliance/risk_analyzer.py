@@ -131,6 +131,7 @@ class RiskAnalyzer:
         )
         transaction_id = str(transaction.get_id)
         recipient_number = transaction.get_recipient_account_number
+        recipient_bank_id = transaction.get_recipient_bank_id
         for event in client_transfers:
             details = event.to_dict()["details"]
             if (
@@ -138,6 +139,7 @@ class RiskAnalyzer:
                 and event.get_transaction_id != transaction_id
                 and details.get("transaction_type") == TransactionType.TRANSFER.value
                 and details.get("recipient_account_number") == recipient_number
+                and details.get("recipient_bank_id") == recipient_bank_id
             ):
                 return False
 

@@ -18,6 +18,7 @@ from models.bank import Bank
 from models.client.client import Client
 from models.common.bank_time import BANK_TIMEZONE
 from models.common.currency import Currency
+from models.common.currency_converter import CurrencyConverter
 from models.compliance.risk_analyzer import RiskAnalyzer
 from models.operations.operations_error import TemporaryTransactionError
 from models.operations.transaction import (
@@ -113,11 +114,17 @@ def known_recipient_history(
 
 
 @pytest.fixture
+def currency_converter() -> CurrencyConverter:
+    return CurrencyConverter()
+
+
+@pytest.fixture
 def processor(
     bank: Bank,
     queue: TransactionQueue,
     audit_log: AuditLog,
     risk_analyser: RiskAnalyzer,
+    currency_converter: CurrencyConverter,
     processing_time: datetime,
     known_recipient_history: None,
 ) -> TransactionProcessor:
@@ -126,6 +133,7 @@ def processor(
         queue,
         audit_log,
         risk_analyser=risk_analyser,
+        currency_converter=currency_converter,
         clock=lambda: processing_time,
     )
 
@@ -159,6 +167,7 @@ def make_transaction(
         amount: Decimal = Decimal("20"),
         currency: Currency = Currency.USD,
         commission_amount: Decimal = Decimal("0"),
+        recipient_bank_id: str | None = None,
     ) -> Transaction:
         return Transaction(
             transaction_type=transaction_type,
@@ -167,6 +176,7 @@ def make_transaction(
             commission_amount=commission_amount,
             acceptor_account_number=sender.account_number,
             recipient_account_number=recipient.account_number,
+            recipient_bank_id=recipient_bank_id,
         )
 
     return make
@@ -195,6 +205,19 @@ def fail_operation(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
     return patch
 
 
+@pytest.fixture
+def adjustable_clock(
+    processing_time: datetime,
+) -> tuple[Callable[[], datetime], Callable[[int], None]]:
+    now = processing_time
+
+    def advance_clock(seconds: int) -> None:
+        nonlocal now
+        now += timedelta(seconds=seconds)
+
+    return lambda: now, advance_clock
+
+
 class TestTransactionProcessorRetry:
     @pytest.fixture
     def retry_processor(
@@ -203,17 +226,17 @@ class TestTransactionProcessorRetry:
         queue: TransactionQueue,
         audit_log: AuditLog,
         risk_analyser: RiskAnalyzer,
-        processing_time: datetime,
+        adjustable_clock: tuple[Callable[[], datetime], Callable[[int], None]],
         known_recipient_history: None,
     ) -> tuple[TransactionProcessor, Callable[[int], None]]:
-        now = processing_time
-
-        def advance_clock(seconds: int) -> None:
-            nonlocal now
-            now += timedelta(seconds=seconds)
-
+        clock, advance_clock = adjustable_clock
         processor = TransactionProcessor(
-            bank, queue, audit_log, clock=lambda: now, risk_analyser=risk_analyser
+            bank,
+            queue,
+            audit_log,
+            clock=clock,
+            risk_analyser=risk_analyser,
+            currency_converter=CurrencyConverter(),
         )
         return processor, advance_clock
 
@@ -325,6 +348,401 @@ class TestTransactionProcessorRetry:
         ]
         failure_details = events[-1].to_dict()["details"]
         assert failure_details["error_type"] == "TemporaryTransactionError"
+
+    def test_canceled_retry_cannot_debit_after_it_becomes_due(
+        self,
+        retry_processor: tuple[TransactionProcessor, Callable[[int], None]],
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        fail_operation: Callable[..., None],
+    ) -> None:
+        processor, advance_clock = retry_processor
+        fail_operation(recipient, "deposit", TemporaryTransactionError("Service busy"))
+        transaction = make_transaction(commission_amount=Decimal("3"))
+        queue.add(transaction, None)
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.PENDING
+        assert queue.cancel(transaction.get_id)
+        following = make_transaction(TransactionType.WITHDRAW)
+        queue.add(following, None)
+        advance_clock(5)
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.CANCELED
+        assert transaction.retry_count == 1
+        assert following.status is TransactionStatus.SUCCESS
+        assert sender.get_balance == Decimal("80")
+        assert recipient.get_balance == Decimal("20")
+        assert not audit_log.find(
+            transaction_id=transaction.get_id,
+            event_type=AuditEventType.TRANSACTION_RETRY_STARTED,
+        )
+
+    def test_recipient_frozen_while_waiting_for_retry_causes_final_failure(
+        self,
+        retry_processor: tuple[TransactionProcessor, Callable[[int], None]],
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        fail_operation: Callable[..., None],
+    ) -> None:
+        processor, advance_clock = retry_processor
+        fail_operation(recipient, "deposit", TemporaryTransactionError("Service busy"))
+        transaction = make_transaction()
+        queue.add(transaction, None)
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.PENDING
+        recipient.account_status = AccountStatus.FROZEN
+        advance_clock(5)
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.FAILED
+        assert transaction.retry_count == 2
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_RETRY_SCHEDULED,
+            AuditEventType.TRANSACTION_RETRY_STARTED,
+            AuditEventType.TRANSACTION_FAILED,
+        ]
+        assert events[-1].to_dict()["details"]["error_type"] == "AccountFrozenError"
+
+
+class TestTransferConversion:
+    def test_converts_principal_and_charges_commission_in_sender_currency(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+    ) -> None:
+        recipient.currency = Currency.EUR
+        transaction = make_transaction(commission_amount=Decimal("3"))
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.SUCCESS
+        assert sender.get_balance == Decimal("77")
+        assert recipient.get_balance == Decimal("36")
+
+    def test_missing_rate_fails_transfer_and_processing_continues(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        fail_operation: Callable[..., None],
+        currency_converter: CurrencyConverter,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delitem(
+            currency_converter.exchanger.rates, (Currency.USD, Currency.RUB)
+        )
+        fail_operation(
+            sender,
+            "withdraw",
+            AssertionError("must fail before debit"),
+            after_change=False,
+        )
+        recipient.currency = Currency.RUB
+        transfer = make_transaction()
+        following = make_transaction(TransactionType.DEPOSIT, currency=Currency.RUB)
+        queue.add(transfer, None)
+        queue.add(following, None)
+
+        processor.process_all()
+
+        assert transfer.status is TransactionStatus.FAILED
+        assert following.status is TransactionStatus.SUCCESS
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("40")
+        events = audit_log.find(
+            transaction_id=transfer.get_id, event_type=AuditEventType.TRANSACTION_FAILED
+        )
+        assert len(events) == 1
+        assert events[0].to_dict()["details"]["error_type"] == "CurrencyNotFoundError"
+
+    def test_rejects_credit_rounded_to_zero_before_debit(
+        self,
+        processor: TransactionProcessor,
+        queue: TransactionQueue,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        fail_operation: Callable[..., None],
+    ) -> None:
+        sender.currency = Currency.RUB
+        fail_operation(
+            sender,
+            "withdraw",
+            AssertionError("must fail before debit"),
+            after_change=False,
+        )
+        transaction = make_transaction(
+            amount=Decimal("0.01"),
+            currency=Currency.RUB,
+            commission_amount=Decimal("3"),
+        )
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.FAILED
+        assert "rounds to zero" in transaction.get_error_message
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+
+
+class TestExternalTransfer:
+    @pytest.fixture
+    def external_account(self, account_creation_data: dict[str, Any]) -> BankAccount:
+        return BankAccount(
+            **{**account_creation_data, "account_id": uuid4()},
+            account_number="recipient",
+            balance=Decimal("20"),
+        )
+
+    @pytest.fixture
+    def external_client(self, external_account: BankAccount) -> Client:
+        return Client(
+            external_account.person,
+            [external_account.account_number],
+            [],
+            "external-secret",
+        )
+
+    @pytest.fixture
+    def external_processor(
+        self,
+        bank: Bank,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        risk_analyser: RiskAnalyzer,
+        adjustable_clock: tuple[Callable[[], datetime], Callable[[int], None]],
+        known_recipient_history: None,
+        external_account: BankAccount,
+        external_client: Client,
+    ) -> TransactionProcessor:
+        clock, _ = adjustable_clock
+        return TransactionProcessor(
+            bank,
+            queue,
+            audit_log,
+            clock=clock,
+            risk_analyser=risk_analyser,
+            external_banks={"other-bank": Bank([external_client], [external_account])},
+            currency_converter=CurrencyConverter(),
+        )
+
+    @pytest.mark.parametrize(
+        ("amount", "target_currency", "fee", "sender_after", "recipient_after"),
+        [
+            pytest.param("20", Currency.EUR, "0.20", "79.80", "36.00", id="converted"),
+            pytest.param(
+                "0.50", Currency.USD, "0.01", "99.49", "20.50", id="rounded-fee"
+            ),
+        ],
+    )
+    def test_sender_bank_charges_one_percent_and_routes_to_external_account(
+        self,
+        external_processor: TransactionProcessor,
+        external_account: BankAccount,
+        external_client: Client,
+        audit_log: AuditLog,
+        queue: TransactionQueue,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        amount: str,
+        target_currency: Currency,
+        fee: str,
+        sender_after: str,
+        recipient_after: str,
+    ) -> None:
+        external_account.currency = target_currency
+        transaction = make_transaction(
+            amount=Decimal(amount),
+            commission_amount=Decimal("3"),
+            recipient_bank_id="other-bank",
+        )
+        queue.add(transaction, None)
+
+        external_processor.process_all()
+
+        assert transaction.status is TransactionStatus.SUCCESS
+        assert transaction.get_commission_amount == Decimal(fee)
+        assert sender.get_balance == Decimal(sender_after)
+        assert recipient.get_balance == Decimal("20")
+        assert external_account.get_balance == Decimal(recipient_after)
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.RISK_DETECTED,
+            AuditEventType.TRANSACTION_SUCCEEDED,
+        ]
+        assert events[1].to_dict()["details"]["risk_reasons"] == "New recipient"
+        details = events[-1].to_dict()["details"]
+        assert details["recipient_bank_id"] == "other-bank"
+        assert details["recipient_client_id"] == str(external_client.id)
+        assert details["commission_amount"] == fee
+
+    def test_unknown_bank_cannot_route_to_a_local_account(
+        self,
+        external_processor: TransactionProcessor,
+        queue: TransactionQueue,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+    ) -> None:
+        transaction = make_transaction(recipient_bank_id="unknown-bank")
+        queue.add(transaction, None)
+
+        external_processor.process_all()
+
+        assert transaction.status is TransactionStatus.FAILED
+        assert "unknown-bank" in transaction.get_error_message
+        assert sender.get_balance == Decimal("100")
+        assert recipient.get_balance == Decimal("20")
+
+    def test_external_credit_failure_refunds_sender_and_fee(
+        self,
+        external_processor: TransactionProcessor,
+        external_account: BankAccount,
+        queue: TransactionQueue,
+        sender: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        fail_operation: Callable[..., None],
+    ) -> None:
+        fail_operation(
+            external_account, "deposit", InvalidOperationError("Credit denied")
+        )
+        transaction = make_transaction(recipient_bank_id="other-bank")
+        queue.add(transaction, None)
+
+        external_processor.process_all()
+
+        assert transaction.status is TransactionStatus.FAILED
+        assert transaction.get_commission_amount == Decimal("0")
+        assert sender.get_balance == Decimal("100")
+        assert external_account.get_balance == Decimal("20")
+
+    @pytest.mark.parametrize(
+        ("amount", "status", "sender_after", "recipient_after"),
+        [
+            pytest.param("99.01", TransactionStatus.SUCCESS, "0", "119.01", id="exact"),
+            pytest.param(
+                "99.02", TransactionStatus.FAILED, "100", "20", id="short-one-cent"
+            ),
+        ],
+    )
+    def test_available_balance_must_cover_external_fee(
+        self,
+        external_processor: TransactionProcessor,
+        external_account: BankAccount,
+        queue: TransactionQueue,
+        sender: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        amount: str,
+        status: TransactionStatus,
+        sender_after: str,
+        recipient_after: str,
+    ) -> None:
+        transaction = make_transaction(
+            amount=Decimal(amount), recipient_bank_id="other-bank"
+        )
+        queue.add(transaction, None)
+
+        external_processor.process_all()
+
+        assert transaction.status is status
+        assert sender.get_balance == Decimal(sender_after)
+        assert external_account.get_balance == Decimal(recipient_after)
+
+    def test_missing_external_account_cannot_route_to_a_local_account(
+        self,
+        external_processor: TransactionProcessor,
+        audit_log: AuditLog,
+        queue: TransactionQueue,
+        sender: BankAccount,
+    ) -> None:
+        transaction = Transaction(
+            transaction_type=TransactionType.TRANSFER,
+            amount=Decimal("20"),
+            currency=Currency.USD,
+            acceptor_account_number=sender.account_number,
+            recipient_account_number=sender.account_number,
+            recipient_bank_id="other-bank",
+        )
+        queue.add(transaction, None)
+
+        external_processor.process_all()
+
+        assert transaction.status is TransactionStatus.FAILED
+        assert sender.get_balance == Decimal("100")
+        events = audit_log.find(
+            transaction_id=transaction.get_id,
+            event_type=AuditEventType.TRANSACTION_FAILED,
+        )
+        assert len(events) == 1
+        assert (
+            events[0].to_dict()["details"]["error_type"] == "RecipientAccountNotFound"
+        )
+
+    def test_retry_of_converted_external_transfer_charges_fee_once(
+        self,
+        external_processor: TransactionProcessor,
+        adjustable_clock: tuple[Callable[[], datetime], Callable[[int], None]],
+        external_account: BankAccount,
+        audit_log: AuditLog,
+        queue: TransactionQueue,
+        sender: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        fail_operation: Callable[..., None],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _, advance_clock = adjustable_clock
+        external_account.currency = Currency.EUR
+        original_deposit = external_account.deposit
+        fail_operation(
+            external_account, "deposit", TemporaryTransactionError("Service busy")
+        )
+        transaction = make_transaction(recipient_bank_id="other-bank")
+        queue.add(transaction, None)
+        external_processor.process_all()
+
+        assert transaction.status is TransactionStatus.PENDING
+        assert sender.get_balance == Decimal("100")
+        assert external_account.get_balance == Decimal("20")
+
+        monkeypatch.setattr(external_account, "deposit", original_deposit)
+        advance_clock(5)
+        external_processor.process_all()
+
+        assert transaction.status is TransactionStatus.SUCCESS
+        assert transaction.retry_count == 2
+        assert sender.get_balance == Decimal("79.80")
+        assert external_account.get_balance == Decimal("36")
+        events = audit_log.find(
+            transaction_id=transaction.get_id,
+            event_type=AuditEventType.TRANSACTION_SUCCEEDED,
+        )
+        assert len(events) == 1
+        details = events[0].to_dict()["details"]
+        assert details["commission_amount"] == "0.20"
+        assert details["attempt_number"] == "2"
 
 
 class TestTransferCommission:
@@ -515,6 +933,7 @@ class TestTransferCommission:
             audit_log,
             risk_analyser=risk_analyser,
             clock=lambda: processing_time,
+            currency_converter=CurrencyConverter(),
         )
 
         processor.process_all()
@@ -567,6 +986,7 @@ class TestTransferCommission:
             audit_log,
             risk_analyser=risk_analyser,
             clock=lambda: processing_time,
+            currency_converter=CurrencyConverter(),
         )
 
         processor.process_all()
@@ -595,6 +1015,7 @@ class TestTransferCommission:
             audit_log,
             risk_analyser=risk_analyser,
             clock=lambda: datetime(2026, 10, 26, 2),
+            currency_converter=CurrencyConverter(),
         )
 
         processor.process_all()
@@ -651,7 +1072,12 @@ class TestTransactionProcessorTime:
         transaction = make_transaction()
         queue.add(transaction, utc_time.astimezone(BANK_TIMEZONE).replace(tzinfo=None))
         processor = TransactionProcessor(
-            bank, queue, audit_log, risk_analyser=risk_analyser, clock=lambda: utc_time
+            bank,
+            queue,
+            audit_log,
+            risk_analyser=risk_analyser,
+            clock=lambda: utc_time,
+            currency_converter=CurrencyConverter(),
         )
 
         processor.process_all()
@@ -909,6 +1335,7 @@ class TestTransactionProcessorAudit:
             audit_log,
             clock=lambda: next(times),
             risk_analyser=risk_analyser,
+            currency_converter=CurrencyConverter(),
         )
         transaction = make_transaction()
         transaction.status = TransactionStatus.PROCESSING
@@ -966,6 +1393,7 @@ class TestTransactionProcessorAudit:
             audit_log,
             risk_analyser=risk_analyser,
             clock=lambda: processing_time,
+            currency_converter=CurrencyConverter(),
         )
         transaction = make_transaction()
         queue.add(transaction, None)
@@ -996,6 +1424,7 @@ class TestTransactionProcessorRisk:
             audit_log,
             risk_analyser=risk_analyser,
             clock=lambda: processing_time,
+            currency_converter=CurrencyConverter(),
         )
         first = make_transaction()
         queue.add(first, None)
@@ -1045,6 +1474,7 @@ class TestTransactionProcessorRisk:
             audit_log,
             risk_analyser=risk_analyser,
             clock=lambda: processing_time,
+            currency_converter=CurrencyConverter(),
         )
         for _ in range(2):
             transaction = make_transaction(amount=Decimal("1000"))
@@ -1112,6 +1542,7 @@ class TestTransactionProcessorRisk:
             audit_log,
             risk_analyser=risk_analyser,
             clock=lambda: night,
+            currency_converter=CurrencyConverter(),
         )
         transaction = make_transaction(transaction_type)
         queue.add(transaction, None)
@@ -1283,6 +1714,7 @@ class TestTransactionProcessorRisk:
             audit_log,
             risk_analyser=risk_analyser,
             clock=lambda: processing_time,
+            currency_converter=CurrencyConverter(),
         )
         transaction = make_transaction(amount=Decimal(amount))
         queue.add(transaction, None)
@@ -1335,6 +1767,7 @@ class TestTransactionProcessorRisk:
             audit_log,
             risk_analyser=risk_analyser,
             clock=lambda: next(times),
+            currency_converter=CurrencyConverter(),
         )
         transaction = make_transaction()
         transaction.status = TransactionStatus.PROCESSING
@@ -1700,6 +2133,7 @@ class TestTransactionProcessor:
             audit_log,
             risk_analyser=risk_analyser,
             clock=lambda: processing_time,
+            currency_converter=CurrencyConverter(),
         )
         transaction = Transaction(
             transaction_type=TransactionType.TRANSFER,
