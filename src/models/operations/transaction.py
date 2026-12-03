@@ -55,6 +55,10 @@ class Transaction:
     def retry_count(self) -> int:
         return self._retry_count
 
+    @property
+    def retry_max_attempts(self) -> int:
+        return self._retry_max_attempts
+
     def increment_retry_count(self) -> None:
         self._retry_count += 1
 

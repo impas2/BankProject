@@ -19,6 +19,7 @@ from models.client.client import Client
 from models.common.bank_time import BANK_TIMEZONE
 from models.common.currency import Currency
 from models.compliance.risk_analyzer import RiskAnalyzer
+from models.operations.operations_error import TemporaryTransactionError
 from models.operations.transaction import (
     Transaction,
     TransactionStatus,
@@ -192,6 +193,138 @@ def fail_operation(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
         monkeypatch.setattr(account, operation, failing_operation)
 
     return patch
+
+
+class TestTransactionProcessorRetry:
+    @pytest.fixture
+    def retry_processor(
+        self,
+        bank: Bank,
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        risk_analyser: RiskAnalyzer,
+        processing_time: datetime,
+        known_recipient_history: None,
+    ) -> tuple[TransactionProcessor, Callable[[int], None]]:
+        now = processing_time
+
+        def advance_clock(seconds: int) -> None:
+            nonlocal now
+            now += timedelta(seconds=seconds)
+
+        processor = TransactionProcessor(
+            bank, queue, audit_log, clock=lambda: now, risk_analyser=risk_analyser
+        )
+        return processor, advance_clock
+
+    def test_temporary_transfer_error_rolls_back_and_retries_when_due(
+        self,
+        retry_processor: tuple[TransactionProcessor, Callable[[int], None]],
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender: BankAccount,
+        recipient: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        fail_operation: Callable[..., None],
+        processing_time: datetime,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        processor, advance_clock = retry_processor
+        error = TemporaryTransactionError("Recipient service unavailable")
+        original_deposit = recipient.deposit
+        fail_operation(recipient, "deposit", error, after_change=True)
+        transaction = make_transaction(commission_amount=Decimal("3"))
+        queue.add(transaction, None)
+
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.PENDING
+        assert transaction.retry_count == 1
+        assert transaction.get_error_message == ""
+        assert sender.get_balance == Decimal(100)
+        assert recipient.get_balance == Decimal(20)
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_RETRY_SCHEDULED,
+        ]
+        scheduled = events[-1]
+        assert scheduled.get_severity is AuditEventSeverity.WARNING
+        details = scheduled.to_dict()["details"]
+        assert details["error_type"] == "TemporaryTransactionError"
+        assert details["error_message"] == str(error)
+        assert details["attempt_number"] == "1"
+        assert details["max_attempts"] == "3"
+        assert datetime.fromisoformat(details["available_at"]) == (
+            processing_time + timedelta(seconds=5)
+        )
+
+        monkeypatch.setattr(recipient, "deposit", original_deposit)
+        advance_clock(4)
+        processor.process_all()
+        assert transaction.status is TransactionStatus.PENDING
+        assert transaction.retry_count == 1
+        assert sender.get_balance == Decimal(100)
+        assert recipient.get_balance == Decimal(20)
+
+        advance_clock(1)
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.SUCCESS
+        assert transaction.retry_count == 2
+        assert sender.get_balance == Decimal(77)
+        assert recipient.get_balance == Decimal(40)
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_RETRY_SCHEDULED,
+            AuditEventType.TRANSACTION_RETRY_STARTED,
+            AuditEventType.TRANSACTION_SUCCEEDED,
+        ]
+
+    def test_temporary_error_becomes_final_on_third_attempt(
+        self,
+        retry_processor: tuple[TransactionProcessor, Callable[[int], None]],
+        queue: TransactionQueue,
+        audit_log: AuditLog,
+        sender: BankAccount,
+        make_transaction: Callable[..., Transaction],
+        fail_operation: Callable[..., None],
+    ) -> None:
+        processor, advance_clock = retry_processor
+        error = TemporaryTransactionError("Withdrawal service unavailable")
+        fail_operation(sender, "withdraw", error, after_change=True)
+        transaction = make_transaction(TransactionType.WITHDRAW)
+        queue.add(transaction, None)
+
+        for attempt in (1, 2):
+            processor.process_all()
+            assert transaction.status is TransactionStatus.PENDING
+            assert transaction.retry_count == attempt
+            assert sender.get_balance == Decimal(100)
+            advance_clock(5)
+
+        processor.process_all()
+        assert transaction.status is TransactionStatus.FAILED
+        assert transaction.get_error_message == str(error)
+        assert sender.get_balance == Decimal(100)
+
+        advance_clock(5)
+        processor.process_all()
+
+        assert transaction.status is TransactionStatus.FAILED
+        assert transaction.retry_count == 3
+        events = audit_log.find(transaction_id=transaction.get_id)
+        assert [event.get_event_type for event in events] == [
+            AuditEventType.TRANSACTION_STARTED,
+            AuditEventType.TRANSACTION_RETRY_SCHEDULED,
+            AuditEventType.TRANSACTION_RETRY_STARTED,
+            AuditEventType.TRANSACTION_RETRY_SCHEDULED,
+            AuditEventType.TRANSACTION_RETRY_STARTED,
+            AuditEventType.TRANSACTION_FAILED,
+        ]
+        failure_details = events[-1].to_dict()["details"]
+        assert failure_details["error_type"] == "TemporaryTransactionError"
 
 
 class TestTransferCommission:

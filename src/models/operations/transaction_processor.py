@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from models.account.account_errors import AccountError, InvalidOperationError
@@ -14,6 +14,7 @@ from models.bank_errors import (
 from models.common.bank_time import bank_now
 from models.compliance.risk_analyzer import RiskAnalyzer
 from models.compliance.risk_level import RiskLevel
+from models.operations.operations_error import TemporaryTransactionError
 from models.operations.transaction import (
     Transaction,
     TransactionStatus,
@@ -103,6 +104,27 @@ class TransactionProcessor:
                     self._make_deposit(processing_transaction)
                 case _:
                     raise InvalidOperationError("Invalid transaction type")
+        except TemporaryTransactionError as error:
+            max_attempts = processing_transaction.retry_max_attempts
+            if processing_transaction.retry_count >= max_attempts:
+                self._record_failure(processing_transaction, error, client_id, details)
+                return
+
+            available_at = self._clock() + timedelta(seconds=5)
+            self._queue.schedule_retry(processing_transaction.get_id, available_at)
+            self._record_audit_event(
+                processing_transaction,
+                AuditEventType.TRANSACTION_RETRY_SCHEDULED,
+                f"Transaction retry scheduled: {error}",
+                client_id,
+                {
+                    **details,
+                    "error_type": type(error).__name__,
+                    "error_message": str(error),
+                    "max_attempts": str(max_attempts),
+                    "available_at": available_at.isoformat(),
+                },
+            )
         except (BankError, AccountError) as error:
             self._record_failure(processing_transaction, error, client_id, details)
         except Exception as error:
@@ -179,6 +201,7 @@ class TransactionProcessor:
                 AuditEventType.TRANSACTION_FAILED: AuditEventSeverity.ERROR,
                 AuditEventType.RISK_DETECTED: AuditEventSeverity.WARNING,
                 AuditEventType.TRANSACTION_BLOCKED: AuditEventSeverity.WARNING,
+                AuditEventType.TRANSACTION_RETRY_SCHEDULED: AuditEventSeverity.WARNING,
             }.get(event_type, AuditEventSeverity.INFO),
             message=message,
             details=details,
